@@ -1,15 +1,16 @@
 //! Claude session journal → Obsidian.
 //!
 //! Ingests Claude Code's own JSONL transcripts (`~/.claude/projects/<dir>/<uuid>.jsonl`)
-//! and renders readable per-session markdown notes into the vault, linking each into the
-//! shared daily index. SlimRDM only ingests and structures; Obsidian summarizes/searches.
+//! and renders readable per-session markdown notes into `Sessions/<YYYY>/<MM>/`. SlimRDM
+//! only ingests and structures; Cosmos (obsummarizer) summarizes them into project
+//! pages and daily notes.
 
 use chrono::{DateTime, Local};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::commands::logging::{upsert_daily_section, write_atomic};
+use crate::commands::logging::{sessions_dir, write_atomic};
 
 /// One rendered turn of a Claude conversation.
 #[derive(Debug, Clone, PartialEq)]
@@ -23,6 +24,9 @@ pub enum Turn {
 #[derive(Debug, Clone)]
 pub struct ClaudeSession {
     pub session_id: String,
+    /// Working directory the session started in, verbatim.
+    pub cwd: String,
+    /// Project derived from `cwd` (see `project_from_cwd`); empty when the cwd names none.
     pub project: String,
     pub git_branch: Option<String>,
     pub model: Option<String>,
@@ -31,13 +35,19 @@ pub struct ClaudeSession {
     pub turns: Vec<Turn>,
 }
 
-/// Last path component of a cwd (handles both `\` and `/`), used as the project name.
-fn project_name(cwd: &str) -> String {
-    cwd.replace('\\', "/")
-        .rsplit('/')
-        .find(|s| !s.is_empty())
-        .unwrap_or(cwd)
-        .to_string()
+/// The project a cwd belongs to: the folder directly under an `apps` root, so
+/// `C:\Apps\NLM\lab` is `NLM`, not `lab`. Empty for the apps root itself and for a
+/// home folder (`C:\Users\<name>`), which say where a shell opened, not what was
+/// worked on; otherwise the last component. Cosmos refines this from the transcript.
+fn project_from_cwd(cwd: &str) -> String {
+    let segs: Vec<&str> = cwd.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
+    if let Some(i) = segs.iter().position(|s| s.eq_ignore_ascii_case("apps")) {
+        return segs.get(i + 1).map(|s| s.to_string()).unwrap_or_default();
+    }
+    if segs.len() == 3 && segs[1].eq_ignore_ascii_case("users") {
+        return String::new();
+    }
+    segs.last().map(|s| s.to_string()).unwrap_or_default()
 }
 
 /// Compact one-line summary of a tool_use block: prefer the salient input field.
@@ -171,7 +181,8 @@ pub fn parse_session(jsonl: &str) -> Option<ClaudeSession> {
     let now = Local::now();
     Some(ClaudeSession {
         session_id: session_id.unwrap_or_else(|| "unknown".to_string()),
-        project: project_name(&cwd),
+        project: project_from_cwd(&cwd),
+        cwd,
         git_branch,
         model,
         start: start.unwrap_or(now),
@@ -180,17 +191,12 @@ pub fn parse_session(jsonl: &str) -> Option<ClaudeSession> {
     })
 }
 
-/// Write a Claude session note to `Claude/<project>/<stem>.md` and link it into the
-/// day's index under `## Claude Sessions`. Returns the note path.
+/// Write a Claude session note to `Sessions/<YYYY>/<MM>/<stem>.md`. Returns the note path.
 pub fn write_claude_note(vault: &Path, session: &ClaudeSession) -> std::io::Result<PathBuf> {
-    let proj = if session.project.is_empty() { "unknown" } else { &session.project };
-    let dir = vault.join("Claude").join(proj);
+    let dir = sessions_dir(vault, &session.start);
     std::fs::create_dir_all(&dir)?;
-    let stem = claude_note_stem(session);
-    let path = dir.join(format!("{stem}.md"));
+    let path = dir.join(format!("{}.md", claude_note_stem(session)));
     write_atomic(&path, &render_claude_note(session))?;
-    let date = session.start.format("%Y-%m-%d").to_string();
-    upsert_daily_section(vault, &date, "Claude Sessions", &stem)?;
     Ok(path)
 }
 
@@ -367,7 +373,12 @@ pub fn claude_note_stem(session: &ClaudeSession) -> String {
 pub fn render_claude_note(session: &ClaudeSession) -> String {
     let mut out = String::from("---\n");
     out.push_str("type: claude\n");
-    out.push_str(&format!("project: {}\n", session.project));
+    if !session.project.is_empty() {
+        out.push_str(&format!("project: {}\n", session.project));
+    }
+    if !session.cwd.is_empty() {
+        out.push_str(&format!("cwd: {}\n", session.cwd));
+    }
     out.push_str(&format!("sessionId: {}\n", session.session_id));
     if let Some(ref m) = session.model {
         out.push_str(&format!("model: {}\n", m));
@@ -375,7 +386,7 @@ pub fn render_claude_note(session: &ClaudeSession) -> String {
     if let Some(ref b) = session.git_branch {
         out.push_str(&format!("gitBranch: {}\n", b));
     }
-    out.push_str(&format!("tags: [slimrdm, claude, {}]\n", session.project));
+    out.push_str("tags: [transcript]\n");
     out.push_str(&format!("start: {}\n", session.start.format("%Y-%m-%dT%H:%M:%S")));
     out.push_str(&format!("end: {}\n", session.end.format("%Y-%m-%dT%H:%M:%S")));
     out.push_str("---\n\n## Conversation\n\n");
@@ -443,8 +454,9 @@ mod tests {
         assert!(note.starts_with("---\n"));
         assert!(note.contains("type: claude"));
         assert!(note.contains("project: SlimRdm"));
+        assert!(note.contains("cwd: C:\\apps\\SlimRdm"));
         assert!(note.contains("model: claude-opus-4-8"));
-        assert!(note.contains("tags: [slimrdm, claude, SlimRdm]"));
+        assert!(note.contains("tags: [transcript]"));
         // Order: user prompt, then reply, then tool markers.
         let u = note.find("How do I run tests?").unwrap();
         let a = note.find("Run cargo test.").unwrap();
@@ -456,18 +468,26 @@ mod tests {
     }
 
     #[test]
-    fn writes_note_and_links_daily() {
+    fn writes_note_to_dated_sessions_folder() {
         let s = parse_session(FIXTURE).unwrap();
         let vault = std::env::temp_dir().join(format!("slimrdm-test-{}", uuid::Uuid::new_v4()));
         let p = write_claude_note(&vault, &s).unwrap();
-        assert!(p.ends_with("Claude/SlimRdm/".to_string() + &claude_note_stem(&s) + ".md"));
+        let expected = format!("Sessions/{}/{}.md", s.start.format("%Y/%m"), claude_note_stem(&s));
+        assert!(p.ends_with(&expected), "{p:?} should end with {expected}");
         assert!(std::fs::read_to_string(&p).unwrap().contains("How do I run tests?"));
-        // Daily index links it under the Claude section.
-        let date = s.start.format("%Y-%m-%d").to_string();
-        let daily = std::fs::read_to_string(vault.join(format!("Daily/{date}.md"))).unwrap();
-        assert!(daily.contains("## Claude Sessions"));
-        assert!(daily.contains(&format!("[[{}]]", claude_note_stem(&s))));
+        // Daily notes belong to Cosmos now; ingest must not create one.
+        assert!(!vault.join("Daily").exists());
         std::fs::remove_dir_all(&vault).ok();
+    }
+
+    #[test]
+    fn project_is_the_folder_under_apps_and_empty_for_home_or_root() {
+        assert_eq!(project_from_cwd("C:\\Apps\\NLM\\lab"), "NLM");
+        assert_eq!(project_from_cwd("c:/apps/Sleepy"), "Sleepy");
+        assert_eq!(project_from_cwd("C:\\apps"), "");
+        assert_eq!(project_from_cwd("C:\\Users\\KingKarl"), "");
+        assert_eq!(project_from_cwd("C:\\Users\\KingKarl\\Documents\\notes"), "notes");
+        assert_eq!(project_from_cwd(""), "");
     }
 
     #[test]

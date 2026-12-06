@@ -1,8 +1,9 @@
 //! Session logging → Obsidian vault.
 //!
 //! Captures SSH session output as cleaned, redacted markdown notes in an
-//! Obsidian vault (per-session notes + an auto-maintained daily index). SlimRDM
-//! only captures and structures; summarizing/searching is left to Obsidian.
+//! Obsidian vault, one note per session under `Sessions/<YYYY>/<MM>/`. SlimRDM
+//! only captures and structures; Cosmos (obsummarizer) builds the summaries,
+//! daily notes and project pages from them.
 
 use chrono::{DateTime, Local};
 use regex::Regex;
@@ -12,92 +13,26 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-lazy_static::lazy_static! {
-    /// Serialises daily-index updates so concurrent session closes don't corrupt the file.
-    static ref DAILY_LOCK: Mutex<()> = Mutex::new(());
+/// `Sessions/<YYYY>/<MM>` — the shared, date-ordered home of every raw transcript
+/// (SSH and Claude). Notes there are owned by SlimRDM alone; Cosmos reads them
+/// and writes its summaries, dailies and project pages elsewhere.
+pub fn sessions_dir(vault: &Path, start: &DateTime<Local>) -> PathBuf {
+    vault
+        .join("Sessions")
+        .join(start.format("%Y").to_string())
+        .join(start.format("%m").to_string())
 }
 
-/// Write (or overwrite) the session note at `SlimRDM/<YYYY>/<MM-DD>/<stem>.md`,
+/// Write (or overwrite) the session note at `Sessions/<YYYY>/<MM>/<stem>.md`,
 /// returning its path. Writes via a temp file + rename so a crash never leaves a
 /// half-written note.
 pub fn write_session_note(vault: &Path, meta: &NoteMeta, transcript: &str) -> std::io::Result<PathBuf> {
-    let dir = vault
-        .join("SlimRDM")
-        .join(meta.start.format("%Y").to_string())
-        .join(meta.start.format("%m-%d").to_string());
+    let dir = sessions_dir(vault, &meta.start);
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(format!("{}.md", session_note_stem(meta)));
     let body = render_session_note(meta, transcript);
     write_atomic(&path, &body)?;
     Ok(path)
-}
-
-/// Create `Daily/<YYYY-MM-DD>.md` if missing and add `- [[<stem>]]` under the SSH
-/// `## Sessions` section, deduping.
-pub fn upsert_daily_index(vault: &Path, meta: &NoteMeta) -> std::io::Result<()> {
-    let date = meta.start.format("%Y-%m-%d").to_string();
-    upsert_daily_section(vault, &date, "Sessions", &session_note_stem(meta))
-}
-
-/// Create `Daily/<date>.md` if missing and add `- [[<link_stem>]]` under the named
-/// `## <section_title>` section (creating the section if absent), deduping. Guarded so
-/// concurrent writers can't clobber the file, and section-aware so different sources
-/// (SSH `Sessions`, `Claude Sessions`) don't cross-contaminate.
-pub fn upsert_daily_section(
-    vault: &Path,
-    date: &str,
-    section_title: &str,
-    link_stem: &str,
-) -> std::io::Result<()> {
-    let _guard = DAILY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = vault.join("Daily");
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{date}.md"));
-    let mut body = if path.exists() {
-        std::fs::read_to_string(&path)?
-    } else {
-        daily_note_body(date)
-    };
-    let link = format!("- [[{link_stem}]]");
-    if body.contains(&link) {
-        return Ok(());
-    }
-    body = insert_link_in_section(&body, &format!("## {section_title}"), &link);
-    write_atomic(&path, &body)
-}
-
-/// Insert `link` at the end of the `header` section (delimited by `## ` lines),
-/// creating the section at the document end if it doesn't exist yet.
-fn insert_link_in_section(body: &str, header: &str, link: &str) -> String {
-    let mut lines: Vec<String> = body.lines().map(|s| s.to_string()).collect();
-    match lines.iter().position(|l| l.trim_end() == header) {
-        Some(h) => {
-            // End of this section = next "## " header after it, else EOF.
-            let mut end = h + 1;
-            while end < lines.len() && !lines[end].trim_start().starts_with("## ") {
-                end += 1;
-            }
-            // Insert after the last non-blank line inside the section.
-            let mut ins = end;
-            while ins > h + 1 && lines[ins - 1].trim().is_empty() {
-                ins -= 1;
-            }
-            lines.insert(ins, link.to_string());
-        }
-        None => {
-            if lines.last().is_some_and(|l| !l.is_empty()) {
-                lines.push(String::new());
-            }
-            lines.push(header.to_string());
-            lines.push(String::new());
-            lines.push(link.to_string());
-        }
-    }
-    let mut out = lines.join("\n");
-    if !out.ends_with('\n') {
-        out.push('\n');
-    }
-    out
 }
 
 pub fn write_atomic(path: &Path, body: &str) -> std::io::Result<()> {
@@ -142,7 +77,6 @@ struct Inner {
     last_output: Instant,
     last_checkpoint: Instant,
     dirty: bool,
-    daily_linked: bool,
 }
 
 /// Captures one SSH session's output to a crash-safe raw file and periodically
@@ -190,7 +124,6 @@ impl SessionLogger {
             last_output: now,
             last_checkpoint: now,
             dirty: false,
-            daily_linked: false,
         }));
         let stop = Arc::new(AtomicBool::new(false));
 
@@ -286,10 +219,6 @@ fn checkpoint(inner: &mut Inner, force: bool) -> std::io::Result<()> {
     let cleaned = clean(&text);
     let redacted = redact(&cleaned, &inner.literal_secrets, &inner.redaction_patterns);
     write_session_note(&inner.vault, &inner.meta, &redacted)?;
-    if !inner.daily_linked {
-        upsert_daily_index(&inner.vault, &inner.meta)?;
-        inner.daily_linked = true;
-    }
     inner.dirty = false;
     inner.last_checkpoint = Instant::now();
     Ok(())
@@ -349,7 +278,7 @@ pub fn render_session_note(meta: &NoteMeta, transcript: &str) -> String {
         fm.push_str(&format!("group: {}\n", g));
     }
     fm.push_str(&format!("connectionId: {}\n", meta.connection_id));
-    fm.push_str(&format!("tags: [{}]\n", meta.tags.join(", ")));
+    fm.push_str(&format!("tags: [{}]\n", note_tags(&meta.tags).join(", ")));
     fm.push_str(&format!("start: {}\n", meta.start.format("%Y-%m-%dT%H:%M:%S")));
     if let Some(end) = meta.end {
         fm.push_str(&format!("end: {}\n", end.format("%Y-%m-%dT%H:%M:%S")));
@@ -365,12 +294,18 @@ pub fn render_session_note(meta: &NoteMeta, transcript: &str) -> String {
     fm
 }
 
-/// Fresh daily-index note skeleton. The `## Summary` section is intentionally
-/// left empty for the user's Obsidian LLM plugin to fill.
-pub fn daily_note_body(date: &str) -> String {
-    format!(
-        "---\ndate: {date}\ntags: [slimrdm, daily]\n---\n\n## Summary\n\n<!-- left empty for your Obsidian LLM plugin to fill -->\n\n## Sessions\n\n"
-    )
+/// Note tags: the connection's own tags plus `transcript`, minus the capture
+/// mechanism (`slimrdm`, `ssh`) — `type:` already says how it was captured, and
+/// mechanism tags drowned out the real ones in tag search.
+pub fn note_tags(tags: &[String]) -> Vec<String> {
+    let mut out = vec!["transcript".to_string()];
+    for t in tags {
+        let lt = t.to_ascii_lowercase();
+        if lt != "slimrdm" && lt != "ssh" && lt != "transcript" && !out.contains(t) {
+            out.push(t.clone());
+        }
+    }
+    out
 }
 
 /// Turn a raw terminal output stream into a readable plain-text transcript:
@@ -507,11 +442,7 @@ mod tests {
         logger.append(b"echo hi\r\nhi\r\n");
         logger.finalize().await;
 
-        let now = chrono::Local::now();
-        let dir = vault
-            .join("SlimRDM")
-            .join(now.format("%Y").to_string())
-            .join(now.format("%m-%d").to_string());
+        let dir = sessions_dir(&vault, &chrono::Local::now());
         let md = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())
@@ -542,37 +473,18 @@ mod tests {
     fn writes_session_note_to_dated_path() {
         let vault = std::env::temp_dir().join(format!("slimrdm-test-{}", uuid::Uuid::new_v4()));
         let p = write_session_note(&vault, &fixed_meta(), "hello").unwrap();
-        assert!(p.ends_with("SlimRDM/2026/06-30/2026-06-30 web01 (14-02).md"));
+        assert!(p.ends_with("Sessions/2026/06/2026-06-30 web01 (14-02).md"));
         let body = std::fs::read_to_string(&p).unwrap();
         assert!(body.contains("hello"));
+        // Daily notes belong to Cosmos now; capture must not create one.
+        assert!(!vault.join("Daily").exists());
         std::fs::remove_dir_all(&vault).ok();
     }
 
     #[test]
-    fn daily_index_creates_and_dedupes() {
-        let vault = std::env::temp_dir().join(format!("slimrdm-test-{}", uuid::Uuid::new_v4()));
-        upsert_daily_index(&vault, &fixed_meta()).unwrap();
-        upsert_daily_index(&vault, &fixed_meta()).unwrap();
-        let daily = vault.join("Daily/2026-06-30.md");
-        let body = std::fs::read_to_string(&daily).unwrap();
-        assert_eq!(body.matches("[[2026-06-30 web01 (14-02)]]").count(), 1);
-        std::fs::remove_dir_all(&vault).ok();
-    }
-
-    #[test]
-    fn daily_sections_coexist_without_crosstalk() {
-        let vault = std::env::temp_dir().join(format!("slimrdm-test-{}", uuid::Uuid::new_v4()));
-        upsert_daily_section(&vault, "2026-06-30", "Sessions", "ssh-note").unwrap();
-        upsert_daily_section(&vault, "2026-06-30", "Claude Sessions", "claude-note").unwrap();
-        // A second SSH link must land under Sessions, not appended at EOF.
-        upsert_daily_section(&vault, "2026-06-30", "Sessions", "ssh-note-2").unwrap();
-        let body = std::fs::read_to_string(vault.join("Daily/2026-06-30.md")).unwrap();
-
-        let claude_hdr = body.find("## Claude Sessions").unwrap();
-        assert!(body.find("[[ssh-note]]").unwrap() < claude_hdr);
-        assert!(body.find("[[ssh-note-2]]").unwrap() < claude_hdr, "ssh-note-2 leaked past the Claude header\n{body}");
-        assert!(body.find("[[claude-note]]").unwrap() > claude_hdr);
-        std::fs::remove_dir_all(&vault).ok();
+    fn note_tags_drop_capture_mechanism() {
+        let tags = vec!["slimrdm".into(), "SSH".into(), "homelab".into(), "homelab".into()];
+        assert_eq!(note_tags(&tags), vec!["transcript".to_string(), "homelab".to_string()]);
     }
 
     #[test]
@@ -590,13 +502,6 @@ mod tests {
         assert!(note.contains("line1\nline2"));
     }
 
-    #[test]
-    fn daily_body_has_summary_and_sessions_headings() {
-        let b = daily_note_body("2026-06-30");
-        assert!(b.contains("## Summary"));
-        assert!(b.contains("## Sessions"));
-        assert!(b.contains("date: 2026-06-30"));
-    }
 
     #[test]
     fn redacts_literal_secrets() {
