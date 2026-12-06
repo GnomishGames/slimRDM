@@ -474,7 +474,7 @@ function LoggingSection() {
       <div className="settings-group settings-group--column" style={{ marginTop: 12 }}>
         <label className="settings-row-label">Obsidian Vault Folder</label>
         <p className="settings-help-text">
-          Notes are written to <code>SlimRDM/</code> and <code>Daily/</code> inside this folder.
+          Transcripts are written to <code>Sessions/</code> inside this folder; Cosmos builds the daily and project notes.
           Required for logging to run.
         </p>
         <div style={{ display: "flex", gap: 6 }}>
