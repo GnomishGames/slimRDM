@@ -28,7 +28,7 @@ export const DEFAULT_RDP_DEFAULTS: RdpDefaults = {
 };
 
 export const DEFAULT_BEHAVIOR: BehaviorSettings = {
-  copyOnSelect: false,
+  copyOnSelect: true,
   confirmCloseTab: false,
   autoReconnect: false,
 };
