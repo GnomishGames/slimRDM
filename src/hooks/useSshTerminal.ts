@@ -7,6 +7,7 @@ import { UnlistenFn, listen } from "@tauri-apps/api/event";
 import { ssh, clipboard } from "../utils/tauri";
 import { getTheme } from "../utils/terminalThemes";
 import { createLinkHandler } from "../utils/linkHandler";
+import { attachForceSelection } from "../utils/forceSelectionMouse";
 import { useAppStore } from "../store/appStore";
 import { useSettingsStore } from "../store/settingsStore";
 import { useToastStore } from "../store/toastStore";
@@ -146,6 +147,8 @@ export function useSshTerminal({ sessionId, connection, containerRef }: UseSshTe
     termRef.current = term;
     fitAddonRef.current = fitAddon;
 
+    const detachForceSelection = attachForceSelection(containerRef.current);
+
     term.onData((data) => { ssh.sendInput(sessionId, data); });
     term.onResize(({ cols, rows }) => { ssh.resize(sessionId, cols, rows); });
     term.onSelectionChange(() => {
@@ -189,6 +192,7 @@ export function useSshTerminal({ sessionId, connection, containerRef }: UseSshTe
     return () => {
       listenersRef.current.forEach((p) => p.then((fn) => fn()));
       resizeObserver.disconnect();
+      detachForceSelection();
       ssh.disconnect(sessionId);
       term.dispose();
     };
