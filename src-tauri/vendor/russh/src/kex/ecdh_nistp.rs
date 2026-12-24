@@ -1,55 +1,61 @@
 use std::marker::PhantomData;
+use std::ops::Deref;
 
 use byteorder::{BigEndian, ByteOrder};
+use elliptic_curve::Generate;
 use elliptic_curve::ecdh::{EphemeralSecret, SharedSecret};
 use elliptic_curve::point::PointCompression;
-use elliptic_curve::sec1::{FromEncodedPoint, ModulusSize, ToEncodedPoint};
+use elliptic_curve::sec1::{FromSec1Point, ModulusSize, ToSec1Point};
 use elliptic_curve::{AffinePoint, Curve, CurveArithmetic, FieldBytesSize};
 use log::debug;
 use p256::NistP256;
 use p384::NistP384;
 use p521::NistP521;
 use sha2::{Digest, Sha256, Sha384, Sha512};
+use ssh_encoding::{Encode, Writer};
 
-use crate::kex::{compute_keys, KexAlgorithm, KexType};
-use crate::keys::encoding::Encoding;
+use super::{KexAlgorithm, SharedSecret as KexSharedSecret, encode_mpint};
+use crate::kex::{KexAlgorithmImplementor, KexType, compute_keys};
 use crate::mac::{self};
 use crate::session::Exchange;
-use crate::{cipher, msg, CryptoVec};
+use crate::{CryptoVec, cipher, msg};
 
 pub struct EcdhNistP256KexType {}
 
 impl KexType for EcdhNistP256KexType {
-    fn make(&self) -> Box<dyn KexAlgorithm + Send> {
-        Box::new(EcdhNistPKex::<NistP256, Sha256> {
+    fn make(&self) -> KexAlgorithm {
+        EcdhNistPKex::<NistP256, Sha256> {
             local_secret: None,
             shared_secret: None,
             _digest: PhantomData,
-        }) as Box<dyn KexAlgorithm + Send>
+        }
+        .into()
     }
 }
 
 pub struct EcdhNistP384KexType {}
 
 impl KexType for EcdhNistP384KexType {
-    fn make(&self) -> Box<dyn KexAlgorithm + Send> {
-        Box::new(EcdhNistPKex::<NistP384, Sha384> {
+    fn make(&self) -> KexAlgorithm {
+        EcdhNistPKex::<NistP384, Sha384> {
             local_secret: None,
             shared_secret: None,
             _digest: PhantomData,
-        }) as Box<dyn KexAlgorithm + Send>
+        }
+        .into()
     }
 }
 
 pub struct EcdhNistP521KexType {}
 
 impl KexType for EcdhNistP521KexType {
-    fn make(&self) -> Box<dyn KexAlgorithm + Send> {
-        Box::new(EcdhNistPKex::<NistP521, Sha512> {
+    fn make(&self) -> KexAlgorithm {
+        EcdhNistPKex::<NistP521, Sha512> {
             local_secret: None,
             shared_secret: None,
             _digest: PhantomData,
-        }) as Box<dyn KexAlgorithm + Send>
+        }
+        .into()
     }
 }
 
@@ -69,11 +75,11 @@ impl<C: Curve + CurveArithmetic, D: Digest> std::fmt::Debug for EcdhNistPKex<C, 
     }
 }
 
-impl<C: Curve + CurveArithmetic, D: Digest> KexAlgorithm for EcdhNistPKex<C, D>
+impl<C: Curve + CurveArithmetic, D: Digest> KexAlgorithmImplementor for EcdhNistPKex<C, D>
 where
     C: PointCompression,
     FieldBytesSize<C>: ModulusSize,
-    AffinePoint<C>: FromEncodedPoint<C> + ToEncodedPoint<C>,
+    AffinePoint<C>: FromSec1Point<C> + ToSec1Point<C>,
 {
     fn skip_exchange(&self) -> bool {
         false
@@ -100,15 +106,14 @@ where
                 .map_err(|_| crate::Error::Inconsistent)?
         };
 
-        let server_secret =
-            elliptic_curve::ecdh::EphemeralSecret::<C>::random(&mut rand_core::OsRng);
+        let server_secret = elliptic_curve::ecdh::EphemeralSecret::<C>::generate_from_rng(&mut rand::rng());
         let server_pubkey = server_secret.public_key();
 
         // fill exchange.
         exchange.server_ephemeral.clear();
         exchange
             .server_ephemeral
-            .extend(&server_pubkey.to_sec1_bytes());
+            .extend_from_slice(&server_pubkey.to_sec1_bytes());
         let shared = server_secret.diffie_hellman(&client_pubkey);
         self.shared_secret = Some(shared);
         Ok(())
@@ -117,19 +122,18 @@ where
     #[doc(hidden)]
     fn client_dh(
         &mut self,
-        client_ephemeral: &mut CryptoVec,
-        buf: &mut CryptoVec,
+        client_ephemeral: &mut Vec<u8>,
+        writer: &mut impl Writer,
     ) -> Result<(), crate::Error> {
-        let client_secret =
-            elliptic_curve::ecdh::EphemeralSecret::<C>::random(&mut rand_core::OsRng);
+        let client_secret = elliptic_curve::ecdh::EphemeralSecret::<C>::generate_from_rng(&mut rand::rng());
         let client_pubkey = client_secret.public_key();
 
         // fill exchange.
         client_ephemeral.clear();
-        client_ephemeral.extend(&client_pubkey.to_sec1_bytes());
+        client_ephemeral.extend_from_slice(&client_pubkey.to_sec1_bytes());
 
-        buf.push(msg::KEX_ECDH_INIT);
-        buf.extend_ssh_string(&client_pubkey.to_sec1_bytes());
+        msg::KEX_ECDH_INIT.encode(writer)?;
+        client_pubkey.to_sec1_bytes().encode(writer)?;
 
         self.local_secret = Some(client_secret);
         Ok(())
@@ -143,51 +147,61 @@ where
         Ok(())
     }
 
+    fn shared_secret_bytes(&self) -> Option<&[u8]> {
+        self.shared_secret
+            .as_ref()
+            .map(|s| s.raw_secret_bytes().deref())
+    }
+
     fn compute_exchange_hash(
         &self,
-        key: &CryptoVec,
+        key: &[u8],
         exchange: &Exchange,
         buffer: &mut CryptoVec,
-    ) -> Result<CryptoVec, crate::Error> {
+    ) -> Result<Vec<u8>, crate::Error> {
         // Computing the exchange hash, see page 7 of RFC 5656.
         buffer.clear();
-        buffer.extend_ssh_string(&exchange.client_id);
-        buffer.extend_ssh_string(&exchange.server_id);
-        buffer.extend_ssh_string(&exchange.client_kex_init);
-        buffer.extend_ssh_string(&exchange.server_kex_init);
+        exchange.client_id.deref().encode(buffer)?;
+        exchange.server_id.deref().encode(buffer)?;
+        exchange.client_kex_init.deref().encode(buffer)?;
+        exchange.server_kex_init.deref().encode(buffer)?;
 
         buffer.extend(key);
-        buffer.extend_ssh_string(&exchange.client_ephemeral);
-        buffer.extend_ssh_string(&exchange.server_ephemeral);
+        exchange.client_ephemeral.deref().encode(buffer)?;
+        exchange.server_ephemeral.deref().encode(buffer)?;
 
         if let Some(ref shared) = self.shared_secret {
-            buffer.extend_ssh_mpint(shared.raw_secret_bytes());
+            encode_mpint(shared.raw_secret_bytes(), buffer)?;
         }
 
         let mut hasher = D::new();
         hasher.update(&buffer);
 
-        let mut res = CryptoVec::new();
-        res.extend(hasher.finalize().as_slice());
-        Ok(res)
+        Ok(hasher.finalize().to_vec())
     }
 
     fn compute_keys(
         &self,
-        session_id: &CryptoVec,
-        exchange_hash: &CryptoVec,
-        cipher: cipher::Name,
+        session_id: &[u8],
+        exchange_hash: &[u8],
+        remote_to_local_cipher: cipher::Name,
+        local_to_remote_cipher: cipher::Name,
         remote_to_local_mac: mac::Name,
         local_to_remote_mac: mac::Name,
         is_server: bool,
     ) -> Result<crate::kex::cipher::CipherPair, crate::Error> {
+        let shared_secret = self
+            .shared_secret
+            .as_ref()
+            .map(|x| KexSharedSecret::from_mpint(x.raw_secret_bytes()))
+            .transpose()?;
+
         compute_keys::<D>(
-            self.shared_secret
-                .as_ref()
-                .map(|x| x.raw_secret_bytes() as &[u8]),
+            shared_secret.as_ref(),
             session_id,
             exchange_hash,
-            cipher,
+            remote_to_local_cipher,
+            local_to_remote_cipher,
             remote_to_local_mac,
             local_to_remote_mac,
             is_server,
@@ -202,14 +216,14 @@ mod tests {
     #[test]
     fn test_shared_secret() {
         let mut party1 = EcdhNistPKex::<NistP256, Sha256> {
-            local_secret: Some(EphemeralSecret::<NistP256>::random(&mut rand_core::OsRng)),
+            local_secret: Some(EphemeralSecret::<NistP256>::generate_from_rng(&mut rand::rng())),
             shared_secret: None,
             _digest: PhantomData,
         };
         let p1_pubkey = party1.local_secret.as_ref().unwrap().public_key();
 
         let mut party2 = EcdhNistPKex::<NistP256, Sha256> {
-            local_secret: Some(EphemeralSecret::<NistP256>::random(&mut rand_core::OsRng)),
+            local_secret: Some(EphemeralSecret::<NistP256>::generate_from_rng(&mut rand::rng())),
             shared_secret: None,
             _digest: PhantomData,
         };

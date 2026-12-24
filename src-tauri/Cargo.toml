@@ -35,7 +35,6 @@ keyring = "2"
 base64 = "0.22"
 sha2 = "0.10"
 minisign-verify = "0.2.5"
-async-trait = "0.1"
 lazy_static = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
 url = "2"
@@ -43,22 +42,21 @@ regex = "1"
 chrono = { version = "0.4", features = ["clock"] }
 
 # SSH
-russh = "0.44"
-russh-keys = "0.44"
+russh = "0.67"
 
 # Logging
 log = "0.4"
 env_logger = "0.11"
 
 # RDP
-ironrdp = { version = "0.17", features = ["connector", "session", "graphics", "pdu", "cliprdr", "core", "dvc", "svc"] }
-ironrdp-cliprdr = "0.7"
-ironrdp-dvc = "0.8"
-ironrdp-egfx = "0.3"
-ironrdp-tokio = { version = "0.10", features = ["reqwest"] }
-ironrdp-tls = { version = "0.2", features = ["rustls"] }
+ironrdp = { version = "0.19", features = ["connector", "session", "graphics", "pdu", "cliprdr", "core", "dvc", "svc"] }
+ironrdp-cliprdr = "0.10"
+ironrdp-dvc = "0.11"
+ironrdp-egfx = "0.6"
+ironrdp-tokio = { version = "0.14", features = ["reqwest"] }
+ironrdp-tls = { version = "0.3", features = ["rustls"] }
 # Shared with ironrdp-tls, so the legacy-TLS fallback can hand it a certificate.
-x509-cert = { version = "0.2", default-features = false, features = ["std"] }
+x509-cert = { version = "0.3", default-features = false, features = ["std"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 smallvec = "1"
 arboard = "3"
@@ -80,20 +78,9 @@ default = ["ssh"]
 ssh = []
 
 [patch.crates-io]
+# Two client login fixes for Cisco IOS and Ubuntu with PAM; see "PATCH (slimRDM)"
+# in src/client/encrypted.rs and the tests in commands/ssh.rs.
 russh = { path = "vendor/russh" }
-# Upstream never advertises SUPPORT_DYN_VC_GFX_PROTOCOL, so no server opens
-# the graphics pipeline channel. See commands/egfx.rs.
-ironrdp-connector = { path = "vendor/ironrdp-connector" }
-# ClearCodec RLEX mis-parses a single-entry palette (upstream issue #1902, still
-# open); the short V-bar cache miss reads its two fields in the wrong order
-# (fixed on upstream master, unreleased); and TILE_FLAG_DIFFERENCE is backported
-# for the progressive decoder below. See the tests in commands/egfx.rs.
-ironrdp-pdu = { path = "vendor/ironrdp-pdu" }
-# Carries the NSCodec subcodec, which upstream leaves as a no-op that silently
-# returns black, plus verbatim copies of upstream master's progressive.rs and
-# srl.rs (difference tiles, and dequantisation relative to 6 rather than 1).
-# Those two files drop out at the next ironrdp release; NSCodec does not.
-ironrdp-graphics = { path = "vendor/ironrdp-graphics" }
 
 [profile.release]
 panic = "abort"

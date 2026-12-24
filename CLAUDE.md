@@ -43,14 +43,23 @@ only a TCP reset.
 *only* through `Microsoft::Windows::RDS::Graphics`. They still advertise the
 legacy bitmap codecs but never produce them, so a client without the channel gets
 a healthy, logged-on session (clipboard and all) on a permanently blank canvas.
-ironrdp defines `SUPPORT_DYN_VC_GFX_PROTOCOL` but never sets it, which is the only
-reason `vendor/ironrdp-connector` exists. `commands/egfx.rs` decodes and queues
+The connector advertises it only with `support_dyn_vc_gfx_protocol: true` in the
+`Config` in `commands/rdp.rs`, and its default is off. `commands/egfx.rs` decodes and queues
 operations; every framebuffer write lives in `commands/rdp.rs` (`blit`, and the
 op loop in `run_session`), in a framebuffer of its own because `DecodedImage`
 exposes no mutable data. Clipping there is per row against the surface width —
 tiles are always 64 wide, so the right-hand column overhangs any desktop whose
 width is not a multiple of 64, and checking against the buffer length instead
 wraps those pixels onto the next row.
+
+**russh upgrades** — `vendor/russh` is upstream plus two login fixes marked
+`PATCH (slimRDM)` in `src/client/encrypted.rs`; carry them over. Three things compile
+fine and break users anyway, so keep their tests in `commands/ssh.rs`: known-host
+fingerprints are stored without the `SHA256:` prefix, and a format change refuses every
+known server as a changed key; the session loop must keep reading `channel.wait()` or
+output freezes after about 2 MB; and algorithm lists are spelled out because russh drops
+old ones from its defaults. russh and ironrdp pin the same pre-release crypto crates, so
+they usually have to be upgraded together.
 
 **Server Deactivate All** — sent when a client reconnects to an existing session.
 Until the client reruns the capability exchange the server sends no graphics,

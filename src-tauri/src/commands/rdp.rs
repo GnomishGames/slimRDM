@@ -19,8 +19,8 @@ use ironrdp::graphics::pointer::DecodedPointer;
 use ironrdp::pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
 use ironrdp::pdu::input::mouse::{MousePdu, PointerFlags};
 use ironrdp::pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
-use ironrdp::pdu::rdp::capability_sets::MajorPlatformType;
-use ironrdp::pdu::gcc::KeyboardType;
+use ironrdp::pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
+use ironrdp::pdu::gcc::{ConnectionType, KeyboardType, RdpVersion};
 use ironrdp_tokio::{self as rdp_tokio, FramedWrite, TokioFramed};
 use ironrdp_cliprdr::{Cliprdr, Client};
 use ironrdp_cliprdr::pdu::{ClipboardFormat, ClipboardFormatId, FormatDataResponse};
@@ -144,7 +144,9 @@ pub async fn rdp_connect(app: AppHandle, params: RdpConnectParams) -> Result<(),
     let session_id = params.session_id.clone();
     let app_clone = app.clone();
 
-    tokio::spawn(async move {
+    // The connector's future is not `Send`, so the session gets a thread of its own
+    // instead of moving between the runtime's workers.
+    tokio::task::spawn_blocking(move || tokio::runtime::Handle::current().block_on(async move {
         let result = run_rdp_session(&app_clone, params, input_rx).await;
         RDP_SESSIONS.lock().unwrap().remove(&session_id);
         let (status, message) = match result {
@@ -152,7 +154,7 @@ pub async fn rdp_connect(app: AppHandle, params: RdpConnectParams) -> Result<(),
             Err(e) => ("error".to_string(), Some(e)),
         };
         let _ = app_clone.emit("rdp-status", RdpStatusEvent { session_id, status, message });
-    });
+    }));
 
     Ok(())
 }
@@ -286,6 +288,8 @@ where
     let width = params.width.unwrap_or(1280) as u16;
     let height = params.height.unwrap_or(800) as u16;
 
+    // `enable_audio_playback` is superseded but still a required field.
+    #[allow(deprecated)]
     let config = Config {
         credentials: Credentials::UsernamePassword {
             username: params.username.clone(),
@@ -294,7 +298,8 @@ where
         domain: params.domain.clone(),
         enable_tls: true,
         enable_credssp: true,
-        keyboard_type: KeyboardType::IbmEnhanced,
+        enable_standard_rdp_security: false,
+        keyboard_type: KeyboardType::IBM_ENHANCED,
         keyboard_subtype: 0,
         keyboard_layout: 0,
         keyboard_functional_keys_count: 12,
@@ -310,6 +315,9 @@ where
         request_data: None,
         autologon: false,
         enable_audio_playback: false,
+        audio_playback_mode: None,
+        enable_audio_capture: false,
+        redirect_multiple_audio_devices: false,
         pointer_software_rendering: false,
         performance_flags: params.performance_flags.as_ref()
             .map(build_performance_flags)
@@ -330,6 +338,20 @@ where
         // Bulk compression stays off, as it was before the 0.17 upgrade.
         compression_type: None,
         multitransport_flags: None,
+        // Hosts running the WDDM RDP display driver paint only through the graphics
+        // pipeline. Without this they never open its channel: a blank canvas.
+        support_dyn_vc_gfx_protocol: true,
+        rdp_version: RdpVersion::V5_PLUS,
+        connection_type: ConnectionType::Lan,
+        monitor_layout: None,
+        monitor_extended_layout: None,
+        desktop_physical_size: None,
+        desktop_orientation: None,
+        device_scale_factor: None,
+        relative_mouse_input: false,
+        remote_application_mode: false,
+        rail_support_level: RailSupportLevel::empty(),
+        dynamic_time_zone: None,
     };
 
     let mut framed = TokioFramed::new(stream);
@@ -510,6 +532,7 @@ where
         None,
     )
     .await
+    .and_then(|outcome| outcome.into_connected())
     .map_err(|e| format!("Authentication failed: {e}"))?;
 
     log::debug!(
@@ -564,7 +587,7 @@ where
         let (outputs, resize_bytes) = tokio::select! {
             frame = reader.read_pdu() => {
                 let (action, payload) = frame.map_err(|e| format!("Read error: {e}"))?;
-                let outputs = active_stage.process(&mut image, action, &payload)
+                let outputs = active_stage.process(&mut image, action, &payload, reader.last_read_at())
                     .map_err(|e| format!("Session error: {e}"))?;
 
                 // The graphics pipeline decodes inside `process`, so anything it
