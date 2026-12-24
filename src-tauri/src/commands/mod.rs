@@ -13,6 +13,7 @@ pub mod logging;
 pub mod rdp;
 pub mod session_restore;
 pub mod ssh;
+pub mod tailscale;
 pub mod trm;
 pub mod tunnel_utils;
 pub mod tunnels;

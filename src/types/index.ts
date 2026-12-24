@@ -38,6 +38,14 @@ export interface Connection {
   autoConnect?: boolean;
   logSessions?: LogMode;
   allowLegacyCrypto?: boolean;
+  /** Set by the backend when this is a device on a synced tailnet. */
+  tailscale?: { nodeId: string };
+}
+
+export interface TailscaleStatus {
+  state: "running" | "stopped" | "missing";
+  /** Whether each device is online, by node ID. */
+  online: Record<string, boolean>;
 }
 
 export interface Category {
@@ -57,6 +65,7 @@ export interface Group {
   privateKeyPath?: string;
   categoryId?: string;
   logSessions?: LogMode;
+  tailscaleSync?: boolean;
 }
 
 export interface Session {

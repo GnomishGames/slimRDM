@@ -244,6 +244,16 @@ html, body, #root {
   min-width: 0;
 }
 
+.conn-online-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1px solid var(--text-muted);
+  flex-shrink: 0;
+  margin-left: auto;
+}
+.conn-online-dot--on { background: var(--green); border-color: var(--green); }
+
 .conn-label {
   font-size: 12px;
   font-weight: 500;

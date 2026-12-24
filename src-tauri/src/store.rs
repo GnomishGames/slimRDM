@@ -34,6 +34,28 @@ pub struct Connection {
     pub log_sessions: LogMode,
     #[serde(default)]
     pub allow_legacy_crypto: bool,
+    /// Set when this is a device on the tailnet of a synced group.
+    #[serde(default)]
+    pub tailscale: Option<TailscaleLink>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TailscaleLink {
+    pub node_id: String,
+    /// MagicDNS suffix of the tailnet the device was last seen on.
+    pub tailnet: String,
+    /// What the sync last wrote. `None` for a connection the user made.
+    pub synced: Option<SyncedFields>,
+    /// The user has changed the connection since the sync made it.
+    pub edited: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncedFields {
+    pub label: String,
+    pub host: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -96,6 +118,12 @@ pub struct Group {
     pub category_id: Option<String>,
     #[serde(default)]
     pub log_sessions: LogMode,
+    /// Keep a connection here for every device on the tailnet.
+    #[serde(default)]
+    pub tailscale_sync: bool,
+    /// Node IDs the user removed from this group.
+    #[serde(default)]
+    pub tailscale_ignored: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -194,6 +222,8 @@ pub struct UpdateGroup {
     pub category_id: Option<String>,
     #[serde(default)]
     pub log_sessions: LogMode,
+    #[serde(default)]
+    pub tailscale_sync: bool,
 }
 
 pub fn init(_app: &AppHandle) -> anyhow::Result<()> {

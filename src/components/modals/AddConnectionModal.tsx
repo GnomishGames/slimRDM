@@ -37,7 +37,7 @@ export function AddConnectionModal({ onClose, editing, prefill }: Props) {
   const [password, setPassword] = useState("");
   const [privateKeyPath, setPrivateKeyPath] = useState(source?.privateKeyPath ?? "");
   const [groupId, setGroupId] = useState<string>(source?.groupId ?? "");
-  const [useGroupCredentials, setUseGroupCredentials] = useState(source?.useGroupCredentials ?? false);
+  const [wantsGroupCredentials, setWantsGroupCredentials] = useState(source?.useGroupCredentials ?? false);
   const [jumpHostId, setJumpHostId] = useState<string>(source?.jumpHostId ?? "");
   const [workingDirectory, setWorkingDirectory] = useState(source?.workingDirectory ?? "");
   const [shellPath, setShellPath] = useState(source?.shellPath ?? "");
@@ -56,6 +56,7 @@ export function AddConnectionModal({ onClose, editing, prefill }: Props) {
 
   const selectedGroup = groups.find((g: Group) => g.id === groupId);
   const groupHasCredentials = !!(selectedGroup?.credentialRef || selectedGroup?.privateKeyPath);
+  const useGroupCredentials = wantsGroupCredentials && groupHasCredentials;
 
   // Password starts empty on edit — user re-enters rather than
   // round-tripping the secret through the webview.
@@ -104,8 +105,6 @@ export function AddConnectionModal({ onClose, editing, prefill }: Props) {
         credentialRef = undefined;
       }
 
-      const effectiveGroupCredentials = useGroupCredentials && groupHasCredentials;
-
       const isTrm = connType === "trm";
 
       const effectiveStartupCommands = connType !== "rdp" ? startupCommands.trim() || undefined : undefined;
@@ -123,7 +122,7 @@ export function AddConnectionModal({ onClose, editing, prefill }: Props) {
           privateKeyPath: authType === "public_key" ? privateKeyPath.trim() : undefined,
           credentialRef: isTrm ? undefined : credentialRef,
           notes: notes.trim() || undefined,
-          useGroupCredentials: isTrm ? false : effectiveGroupCredentials,
+          useGroupCredentials: isTrm ? false : useGroupCredentials,
           jumpHostId: isTrm ? undefined : jumpHostId || undefined,
           workingDirectory: isTrm ? workingDirectory.trim() || undefined : undefined,
           shellPath: isTrm ? shellPath.trim() || undefined : undefined,
@@ -145,7 +144,7 @@ export function AddConnectionModal({ onClose, editing, prefill }: Props) {
           credentialRef: isTrm ? undefined : credentialRef,
           notes: notes.trim() || undefined,
           tags: [],
-          useGroupCredentials: isTrm ? false : effectiveGroupCredentials,
+          useGroupCredentials: isTrm ? false : useGroupCredentials,
           jumpHostId: isTrm ? undefined : jumpHostId || undefined,
           workingDirectory: isTrm ? workingDirectory.trim() || undefined : undefined,
           shellPath: isTrm ? shellPath.trim() || undefined : undefined,
@@ -276,7 +275,7 @@ export function AddConnectionModal({ onClose, editing, prefill }: Props) {
 
           {groups.length > 0 && (
             <Field label="Group">
-              <select className="field-input field-select" value={groupId} onChange={e => { setGroupId(e.target.value); setUseGroupCredentials(false); }}>
+              <select className="field-input field-select" value={groupId} onChange={e => { setGroupId(e.target.value); setWantsGroupCredentials(false); }}>
                 <option value="">No group</option>
                 {sortGroups(groups).map((g: Group) => (
                   <option key={g.id} value={g.id}>{g.name}</option>
@@ -292,7 +291,7 @@ export function AddConnectionModal({ onClose, editing, prefill }: Props) {
                 <button
                   type="button"
                   className={clsx("toggle", useGroupCredentials && "toggle--on")}
-                  onClick={() => setUseGroupCredentials((v) => !v)}
+                  onClick={() => setWantsGroupCredentials((v) => !v)}
                 >
                   <span className="toggle-thumb" />
                 </button>

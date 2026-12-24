@@ -57,6 +57,8 @@ pub fn run() {
             commands::groups::add_group,
             commands::groups::update_group,
             commands::groups::delete_group,
+            // Tailscale
+            commands::tailscale::sync_tailscale,
             // SSH
             commands::ssh::ssh_connect,
             commands::ssh::ssh_disconnect,

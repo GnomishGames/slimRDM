@@ -13,7 +13,7 @@ interface Props {
 }
 
 export function EditGroupModal({ group, onClose }: Props) {
-  const { updateGroup, categories } = useAppStore();
+  const { updateGroup, syncTailscale, tailscale, categories } = useAppStore();
   const mouseDownOnBackdrop = useRef(false);
   const [name, setName] = useState(group.name);
   const [categoryId, setCategoryId] = useState(group.categoryId ?? "");
@@ -22,6 +22,7 @@ export function EditGroupModal({ group, onClose }: Props) {
   const [password, setPassword] = useState("");
   const [privateKeyPath, setPrivateKeyPath] = useState(group.privateKeyPath ?? "");
   const [logSessions, setLogSessions] = useState<LogMode>(group.logSessions ?? "inherit");
+  const [tailscaleSync, setTailscaleSync] = useState(group.tailscaleSync ?? false);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
 
@@ -69,7 +70,9 @@ export function EditGroupModal({ group, onClose }: Props) {
         authType: username.trim() ? authType : undefined,
         privateKeyPath: keyPath,
         logSessions,
+        tailscaleSync,
       });
+      if (tailscaleSync) syncTailscale();
       onClose();
     } catch (err) {
       setErrors({ _form: String(err) });
@@ -190,6 +193,34 @@ export function EditGroupModal({ group, onClose }: Props) {
               </button>
             </div>
           )}
+
+          <div className="field-section-divider">Tailscale</div>
+
+          <Field label="Sync devices">
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={tailscaleSync}
+                aria-label="Sync with Tailscale"
+                className={clsx("toggle", tailscaleSync && "toggle--on")}
+                onClick={() => setTailscaleSync((v) => !v)}
+              >
+                <span className="toggle-thumb" />
+              </button>
+              <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                {!tailscaleSync
+                  ? "Off"
+                  : tailscale?.state === "missing"
+                    ? "Tailscale isn't installed on this computer"
+                    : tailscale?.state === "stopped"
+                      ? "Tailscale is stopped or signed out"
+                      : username.trim()
+                        ? "Adds your tailnet's devices, using the login above"
+                        : "Adds your tailnet's devices. Set a username above so they can log in"}
+              </span>
+            </div>
+          </Field>
 
           <div className="field-section-divider">Session Logging</div>
 

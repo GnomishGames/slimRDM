@@ -2,7 +2,7 @@ import { create } from "zustand";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Category, Connection, Group, PaneNode, Session, SessionStatus,
-  TunnelConfig, TunnelRuntime, TunnelStatus,
+  TailscaleStatus, TunnelConfig, TunnelRuntime, TunnelStatus,
 } from "../types";
 import { tunnels as tunnelsApi } from "../utils/tauri";
 import { SessionLayout } from "../utils/sessionSnapshot";
@@ -23,6 +23,9 @@ interface AppState {
   tunnelConfigs: TunnelConfig[];
   tunnelRuntimes: Record<string, TunnelRuntime>;
 
+  /** Null until a group is synced, and whenever the last check failed. */
+  tailscale: TailscaleStatus | null;
+
   // UI
   searchQuery: string;
   selectedGroupId: string | null;
@@ -38,6 +41,7 @@ interface AppState {
   addGroup: (group: Omit<Group, "id">) => Promise<Group>;
   updateGroup: (group: Group) => Promise<void>;
   deleteGroup: (id: string) => Promise<void>;
+  syncTailscale: () => Promise<void>;
   addCategory: (cat: { name: string }) => Promise<Category>;
   updateCategory: (cat: Category) => Promise<void>;
   deleteCategory: (id: string) => Promise<void>;
@@ -87,6 +91,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   sessions: [],
   tunnelConfigs: [],
   tunnelRuntimes: {},
+  tailscale: null,
   activeSessionId: null,
   tabLayouts: {},
   searchQuery: "",
@@ -143,6 +148,18 @@ export const useAppStore = create<AppState>((set, get) => ({
         c.groupId === id ? { ...c, groupId: undefined } : c
       ),
     }));
+  },
+
+  syncTailscale: async () => {
+    try {
+      const { changed, ...tailscale } =
+        await invoke<TailscaleStatus & { changed: boolean }>("sync_tailscale");
+      set({ tailscale });
+      if (changed) await get().loadConnections();
+    } catch (err) {
+      console.error(err);
+      set({ tailscale: null });
+    }
   },
 
   addCategory: async (cat) => {
