@@ -8,6 +8,7 @@ import { ssh, clipboard } from "../utils/tauri";
 import { getTheme } from "../utils/terminalThemes";
 import { createLinkHandler } from "../utils/linkHandler";
 import { attachForceSelection } from "../utils/forceSelectionMouse";
+import { markRemoteClose, persistScrollback, replayScrollback } from "../utils/sessionPersistence";
 import { useAppStore } from "../store/appStore";
 import { useSettingsStore } from "../store/settingsStore";
 import { useToastStore } from "../store/toastStore";
@@ -90,10 +91,11 @@ function resolveLogging(conn: Connection): SessionLogParams | undefined {
 interface UseSshTerminalOptions {
   sessionId: string;
   connection: Connection;
+  restored?: boolean;
   containerRef: React.RefObject<HTMLDivElement>;
 }
 
-export function useSshTerminal({ sessionId, connection, containerRef }: UseSshTerminalOptions) {
+export function useSshTerminal({ sessionId, connection, restored, containerRef }: UseSshTerminalOptions) {
   const termRef = useRef<Terminal | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
   const webglAddonRef = useRef<WebglAddon | null>(null);
@@ -148,6 +150,7 @@ export function useSshTerminal({ sessionId, connection, containerRef }: UseSshTe
     fitAddonRef.current = fitAddon;
 
     const detachForceSelection = attachForceSelection(containerRef.current);
+    const stopPersisting = persistScrollback(term, sessionId);
 
     term.onData((data) => { ssh.sendInput(sessionId, data); });
     term.onResize(({ cols, rows }) => { ssh.resize(sessionId, cols, rows); });
@@ -174,6 +177,7 @@ export function useSshTerminal({ sessionId, connection, containerRef }: UseSshTe
             setSessionStatus(sessionId, "connected");
             term.writeln("\r\n\x1b[32m● Connected\x1b[0m\r\n");
           } else if (status === "closed") {
+            markRemoteClose(sessionId);
             closePane(sessionId);
           } else if (status === "error") {
             setSessionStatus(sessionId, "error", message);
@@ -193,8 +197,10 @@ export function useSshTerminal({ sessionId, connection, containerRef }: UseSshTe
       listenersRef.current.forEach((p) => p.then((fn) => fn()));
       resizeObserver.disconnect();
       detachForceSelection();
+      stopPersisting();
       ssh.disconnect(sessionId);
       term.dispose();
+      termRef.current = null;
     };
   }, [sessionId]);
 
@@ -234,11 +240,16 @@ export function useSshTerminal({ sessionId, connection, containerRef }: UseSshTe
 
   const connect = useCallback(async () => {
     const term = termRef.current;
+    setSessionStatus(sessionId, "connecting");
     try {
       await Promise.all(listenersRef.current);
     } catch (err) {
       term?.writeln(`\r\n\x1b[31m● Event listener setup failed: ${err}\x1b[0m`);
       return;
+    }
+    if (restored && term) {
+      await replayScrollback(term, sessionId);
+      if (!termRef.current) return; // closed while loading
     }
     try {
       const { sshDefaults } = useSettingsStore.getState();

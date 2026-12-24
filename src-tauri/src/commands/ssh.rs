@@ -365,6 +365,7 @@ async fn run_ssh_session(
     if let Some(ref logger) = logger {
         logger.add_literal_secret(stored_pw.clone());
     }
+    crate::commands::session_restore::register_secret(&stored_pw);
 
     // Authenticate
     let authenticated = match &params.auth_type {

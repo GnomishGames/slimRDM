@@ -27,7 +27,8 @@ export default defineConfig(async () => ({
           // values are entry modules, so an id that stops resolving is a hard
           // build failure — and one that only shows up in a production build.
           xterm: ["@xterm/xterm", "@xterm/addon-fit",
-                  "@xterm/addon-web-links", "@xterm/addon-webgl"],
+                  "@xterm/addon-web-links", "@xterm/addon-webgl",
+                  "@xterm/addon-serialize"],
           react: ["react", "react-dom"],
         },
       },

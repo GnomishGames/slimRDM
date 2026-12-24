@@ -1,6 +1,7 @@
 import { useEffect, useRef, useCallback } from "react";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { rdp, clipboard } from "../utils/tauri";
+import { markRemoteClose } from "../utils/sessionPersistence";
 import { useAppStore } from "../store/appStore";
 import { useSettingsStore } from "../store/settingsStore";
 import { Connection, SessionStatus } from "../types";
@@ -199,12 +200,14 @@ export function useRdpCanvas({ sessionId, connection, canvasRef }: UseRdpCanvasO
     let unlistenClipboardText: UnlistenFn | null = null;
 
     const init = async () => {
+      setSessionStatus(sessionId, "connecting");
       unlistenStatus = await listen<{ sessionId: string; status: string; message?: string }>(
         "rdp-status",
         (event) => {
           if (event.payload.sessionId !== sessionId) return;
           const { status, message } = event.payload;
           if (status === "disconnected") {
+            markRemoteClose(sessionId);
             closePane(sessionId);
           } else if (status === "error") {
             setSessionStatus(sessionId, status as SessionStatus, message);

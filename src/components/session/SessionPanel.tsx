@@ -34,6 +34,7 @@ function SshPanel({ session, active, focused }: Props) {
   const { connect, term, fit } = useSshTerminal({
     sessionId: session.id,
     connection: session.connection,
+    restored: session.restored,
     containerRef,
   });
 
@@ -64,6 +65,8 @@ function TrmPanel({ session, active, focused }: Props) {
   const { connect, term, fit } = useTrmTerminal({
     sessionId: session.id,
     connection: session.connection,
+    restored: session.restored,
+    claude: session.claude,
     containerRef,
   });
 

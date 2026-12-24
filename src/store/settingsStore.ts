@@ -31,6 +31,7 @@ export const DEFAULT_BEHAVIOR: BehaviorSettings = {
   copyOnSelect: true,
   confirmCloseTab: false,
   autoReconnect: false,
+  restoreSessions: "auto",
 };
 
 export const DEFAULT_LOGGING: LoggingSettings = {

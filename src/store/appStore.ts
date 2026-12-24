@@ -5,6 +5,7 @@ import {
   TunnelConfig, TunnelRuntime, TunnelStatus,
 } from "../types";
 import { tunnels as tunnelsApi } from "../utils/tauri";
+import { SessionLayout } from "../utils/sessionSnapshot";
 import {
   countLeaves, firstLeafSessionId, insertSplit, removeLeaf, updateRatio,
 } from "../utils/paneTree";
@@ -51,6 +52,7 @@ interface AppState {
   clearTunnelRuntime: (id: string) => void;
 
   openSession: (connection: Connection) => string;
+  restoreSessions: (layout: SessionLayout) => void;
   closeTab: (primarySessionId: string) => void;
   setSessionStatus: (sessionId: string, status: SessionStatus, error?: string) => void;
   setSessionNote: (sessionId: string, note?: string) => void;
@@ -230,6 +232,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     };
     set((s) => ({ sessions: [...s.sessions, session], activeSessionId: sessionId }));
     return sessionId;
+  },
+
+  restoreSessions: ({ sessions, tabLayouts, activeSessionId }) => {
+    set({ sessions, tabLayouts, activeSessionId });
   },
 
   closeTab: (primaryId) => {
