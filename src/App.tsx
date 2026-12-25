@@ -6,14 +6,19 @@ import { SessionPanel } from "./components/session/SessionPanel";
 import { PaneHeader } from "./components/session/PaneHeader";
 import { SplitDivider } from "./components/session/SplitDivider";
 import { AddConnectionModal } from "./components/modals/AddConnectionModal";
+import { RestoreSessionsModal } from "./components/modals/RestoreSessionsModal";
 import { useAppStore } from "./store/appStore";
 import { useSettingsStore } from "./store/settingsStore";
 import { useToastStore } from "./store/toastStore";
-import { updates, UpdateInfo } from "./utils/tauri";
+import { sessionRestore, updates, UpdateInfo } from "./utils/tauri";
 import { open as openUrl } from "@tauri-apps/plugin-shell";
 import { collectLeafSessionIds, computePaneLayout, countLeaves } from "./utils/paneTree";
 import "./styles.css";
 import { sortConnections } from "./utils/ordering";
+import { startSessionPersistence } from "./utils/sessionPersistence";
+import {
+  dropStale, parseSnapshot, restoreSnapshot, SessionLayout, STALE_AFTER_DAYS,
+} from "./utils/sessionSnapshot";
 
 export default function App() {
   const {
@@ -30,6 +35,10 @@ export default function App() {
   const [updateDownloading, setUpdateDownloading] = useState(false);
   const dismissTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [showAddModal, setShowAddModal] = useState(false);
+  const [pendingRestore, setPendingRestore] = useState<SessionLayout | null>(null);
+  // Sessions whose tab has been viewed. A panel mounts — and connects — on first
+  // view, because a hidden one has no size to give the remote.
+  const viewedRef = useRef(new Set<string>());
 
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
@@ -70,12 +79,48 @@ export default function App() {
     return () => { unlisten.then((fn) => fn()); };
   }, []);
 
+  // Runs once the previous run's sessions are restored, discarded, or absent.
+  const finishStartup = (layout: SessionLayout | null) => {
+    setPendingRestore(null);
+    const { connections, openSession, restoreSessions, setSessionStatus } = useAppStore.getState();
+    if (layout) restoreSessions(layout);
+    const restoredIds = new Set(layout?.sessions.map((s) => s.connectionId));
+    const opened = sortConnections(connections.filter((c) => c.autoConnect && !restoredIds.has(c.id)))
+      .map((c) => openSession(c));
+    if (layout?.activeSessionId) setActiveSession(layout.activeSessionId);
+    // Unviewed tabs haven't started connecting yet.
+    const { activeSessionId } = useAppStore.getState();
+    opened.filter((id) => id !== activeSessionId).forEach((id) => setSessionStatus(id, "disconnected"));
+    startSessionPersistence();
+  };
+
   useEffect(() => {
     Promise.all([loadConnections(), loadGroups(), loadCategories(), loadSettings(), loadTunnelConfigs()])
-      .then(() => {
-        const { connections, openSession } = useAppStore.getState();
-        sortConnections(connections.filter((c) => c.autoConnect))
-          .forEach((c) => openSession(c));
+      .then(async () => {
+        const mode = useSettingsStore.getState().behavior.restoreSessions;
+        if (mode === "off") {
+          await sessionRestore.clear().catch(console.error);
+          finishStartup(null);
+          return;
+        }
+        const snapshot = parseSnapshot(await sessionRestore.load().catch((err) => {
+          console.error(err);
+          return null;
+        }));
+        const recent = snapshot && dropStale(snapshot);
+        const layout = recent && restoreSnapshot(recent, useAppStore.getState().connections);
+        const skipped = snapshot && recent
+          ? Object.keys(snapshot.connectionIds).length - Object.keys(recent.connectionIds).length
+          : 0;
+        if (skipped) {
+          useToastStore.getState().show(
+            `Not reopened: ${skipped} ${skipped === 1 ? "session" : "sessions"} unused for over ${STALE_AFTER_DAYS} days`,
+            6000,
+          );
+        }
+        if (!layout?.sessions.length) finishStartup(null);
+        else if (mode === "auto") finishStartup(layout);
+        else setPendingRestore(layout);
       });
     updates.check().then((info) => {
       if (info.hasUpdate) {
@@ -154,6 +199,13 @@ export default function App() {
   return (
     <>
       {showAddModal && <AddConnectionModal onClose={() => setShowAddModal(false)} />}
+      {pendingRestore && (
+        <RestoreSessionsModal
+          layout={pendingRestore}
+          onRestore={() => finishStartup(pendingRestore)}
+          onDiscard={() => finishStartup(null)}
+        />
+      )}
       {toastMessage && <div className="copy-toast">{toastMessage}</div>}
       {updateInfo && (
         <div className="update-toast">
@@ -188,7 +240,7 @@ export default function App() {
             <>
               <SessionTabs />
               {/*
-                All session panels live in the same container at all times.
+                All viewed session panels live in the same container at all times.
                 Moving them to a different parent remounts xterm and kills connections.
                 In split mode: absolute positioning places each panel in its pane slot.
                 In single mode: display:none hides non-active panels (existing behaviour).
@@ -199,6 +251,8 @@ export default function App() {
                   const active = isSplit
                     ? panelStyle !== undefined
                     : session.id === activeTabId;
+                  if (active) viewedRef.current.add(session.id);
+                  if (!viewedRef.current.has(session.id)) return null;
                   const focused = session.id === activeSessionId;
                   return (
                     <SessionPanel

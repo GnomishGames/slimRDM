@@ -1,4 +1,5 @@
 pub mod categories;
+pub mod claude_panes;
 pub mod claude_sessions;
 pub mod clipboard;
 pub mod connections;
@@ -10,6 +11,7 @@ pub mod known_hosts;
 pub mod legacy_tls;
 pub mod logging;
 pub mod rdp;
+pub mod session_restore;
 pub mod ssh;
 pub mod trm;
 pub mod tunnel_utils;

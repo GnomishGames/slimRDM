@@ -69,6 +69,17 @@ export interface Session {
   /** Progress note for a session that has not failed, e.g. a connection retry. */
   note?: string;
   tabId: string;
+  /** Reopened from a previous run, so it may have saved scrollback to replay. */
+  restored?: boolean;
+  /** Carried over from a previous run: when the tab was last used (ms). */
+  lastUsedAt?: number;
+  /** Carried over from a previous run: the Claude Code conversation to resume. */
+  claude?: ClaudeConversation;
+}
+
+export interface ClaudeConversation {
+  id: string;
+  cwd: string;
 }
 
 export interface PaneLeaf {
@@ -112,10 +123,13 @@ export interface SshDefaults {
   connectTimeout: number;    // seconds
 }
 
+export type RestoreMode = "ask" | "auto" | "off";
+
 export interface BehaviorSettings {
   copyOnSelect: boolean;
   confirmCloseTab: boolean;
   autoReconnect: boolean;
+  restoreSessions: RestoreMode;
 }
 
 export interface LoggingSettings {
