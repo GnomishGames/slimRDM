@@ -7,18 +7,23 @@ import { UnlistenFn, listen } from "@tauri-apps/api/event";
 import { trm, clipboard } from "../utils/tauri";
 import { getTheme } from "../utils/terminalThemes";
 import { createLinkHandler } from "../utils/linkHandler";
+import { attachForceSelection } from "../utils/forceSelectionMouse";
+import { markRemoteClose, persistScrollback, replayScrollback } from "../utils/sessionPersistence";
+import { resumeCommands } from "../utils/claudeResume";
 import { useAppStore } from "../store/appStore";
 import { useSettingsStore } from "../store/settingsStore";
 import { useToastStore } from "../store/toastStore";
-import { Connection } from "../types";
+import { ClaudeConversation, Connection } from "../types";
 
 interface UseTrmTerminalOptions {
   sessionId: string;
   connection: Connection;
+  restored?: boolean;
+  claude?: ClaudeConversation;
   containerRef: React.RefObject<HTMLDivElement>;
 }
 
-export function useTrmTerminal({ sessionId, connection, containerRef }: UseTrmTerminalOptions) {
+export function useTrmTerminal({ sessionId, connection, restored, claude, containerRef }: UseTrmTerminalOptions) {
   const termRef = useRef<Terminal | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
   const webglAddonRef = useRef<WebglAddon | null>(null);
@@ -68,6 +73,9 @@ export function useTrmTerminal({ sessionId, connection, containerRef }: UseTrmTe
     termRef.current = term;
     fitAddonRef.current = fitAddon;
 
+    const detachForceSelection = attachForceSelection(containerRef.current, term);
+    const stopPersisting = persistScrollback(term, sessionId);
+
     term.onData((data) => { trm.sendInput(sessionId, data); });
     term.onResize(({ cols, rows }) => { trm.resize(sessionId, cols, rows); });
     term.onSelectionChange(() => {
@@ -93,6 +101,7 @@ export function useTrmTerminal({ sessionId, connection, containerRef }: UseTrmTe
             setSessionStatus(sessionId, "connected");
             term.writeln("\r\n\x1b[32m● Connected\x1b[0m\r\n");
           } else if (status === "disconnected") {
+            markRemoteClose(sessionId);
             closePane(sessionId);
           } else if (status === "error") {
             setSessionStatus(sessionId, "error", message);
@@ -111,8 +120,11 @@ export function useTrmTerminal({ sessionId, connection, containerRef }: UseTrmTe
     return () => {
       listenersRef.current.forEach((p) => p.then((fn) => fn()));
       resizeObserver.disconnect();
+      detachForceSelection();
+      stopPersisting();
       trm.disconnect(sessionId);
       term.dispose();
+      termRef.current = null;
     };
   }, [sessionId]);
 
@@ -150,18 +162,28 @@ export function useTrmTerminal({ sessionId, connection, containerRef }: UseTrmTe
 
   const connect = useCallback(async () => {
     const term = termRef.current;
+    setSessionStatus(sessionId, "connecting");
     try {
       await Promise.all(listenersRef.current);
     } catch (err) {
       term?.writeln(`\r\n\x1b[31m● Event listener setup failed: ${err}\x1b[0m`);
       return;
     }
+    const resume = claude && await trm.claudeConversationExists(claude.id).catch(() => false);
+    // Claude redraws the conversation it resumes, so replaying would show it twice.
+    if (restored && term && !resume) await replayScrollback(term, sessionId);
+    if (!termRef.current) return; // closed while loading
     try {
       await trm.connect({
         sessionId,
         workingDirectory: connection.workingDirectory,
         shellPath: connection.shellPath,
-        startupCommands: connection.startupCommands,
+        startupCommands: resume
+          ? resumeCommands(
+              connection.startupCommands, claude, connection.shellPath,
+              navigator.userAgent.includes("Windows"),
+            )
+          : connection.startupCommands,
         initialCols: term?.cols,
         initialRows: term?.rows,
       });

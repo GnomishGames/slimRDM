@@ -1011,6 +1011,15 @@ kbd {
   padding-top: 4px;
 }
 
+.restore-list {
+  margin: 0;
+  padding-left: 18px;
+  max-height: 40vh;
+  overflow-y: auto;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
 /* Fields */
 .field-row {
   display: flex;

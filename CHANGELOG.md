@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.9.0] - 2026-12-24
+
+### Added
+- **Sessions survive a restart** — tabs, split layouts and terminal scrollback are saved as you work, so an unexpected reboot no longer loses them. The next launch reopens them, leaving out any that had gone unused for over 3 days; Settings → Behavior → Restore Sessions can make it ask first or turn it off. Connections are re-established, not resumed: a program that was running in a shell is not brought back, and startup commands run again. Saved scrollback is redacted the same way session logs are, but it is not encrypted.
+- **Claude Code conversations resume** — a restored local terminal that was running Claude Code reopens the same conversation, in the same folder and with the flags from its startup command. A reply that was still being written is cut off at the last point Claude saved. Claude running over SSH is not covered.
+- **Drag to select in programs that use the mouse** — dragging selects text even when the program in the terminal has mouse tracking on.
+
+### Changed
+- **Copy on select is on by default** — an existing choice in Settings is kept.
+- **Transcripts are written to `Sessions/`** — SSH and Claude transcripts go to `Sessions/<YYYY>/<MM>/` in the vault, and SlimRDM no longer creates or edits daily notes.
+
+### Fixed
+- **Tabs opened in the background no longer hang on "connecting"** — with several auto-connect connections, only the last one opened actually connected. Each tab now connects the first time it is viewed.
+
 ## [1.8.0] - 2026-09-18
 
 ### Security

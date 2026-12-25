@@ -7,7 +7,7 @@ import { useSettingsStore } from "../../store/settingsStore";
 import { useAppStore } from "../../store/appStore";
 import { TERMINAL_THEMES, FONT_FAMILIES } from "../../utils/terminalThemes";
 import { APP_THEMES } from "../../utils/appThemes";
-import { CursorStyle, RdpDefaults, TerminalRenderer } from "../../types";
+import { CursorStyle, RdpDefaults, RestoreMode, TerminalRenderer } from "../../types";
 import { dialog, data, updates, claude, UpdateInfo } from "../../utils/tauri";
 import clsx from "clsx";
 
@@ -393,6 +393,26 @@ function BehaviorSection() {
     <div className="settings-section">
       <h3 className="settings-section-title">Behavior</h3>
 
+      <div className="settings-group">
+        <label className="settings-row-label" htmlFor="restore-sessions">Restore Sessions</label>
+        <select
+          id="restore-sessions"
+          className="field-input field-select settings-select-narrow"
+          value={behavior.restoreSessions}
+          onChange={(e) => setBehavior({ restoreSessions: e.target.value as RestoreMode })}
+        >
+          <option value="auto">Automatic</option>
+          <option value="ask">Ask at launch</option>
+          <option value="off">Off</option>
+        </select>
+      </div>
+      <p className="settings-help-text">
+        Reopen the tabs that were open when SlimRDM last closed, leaving out any unused
+        for over 3 days. Local terminals resume their Claude Code conversation; others
+        get their scrollback back. Scrollback is saved on this computer unencrypted, with known passwords and your redaction
+        patterns masked. Off deletes anything saved.
+      </p>
+
       {rows.map(({ key, label, help }) => (
         <div key={key}>
           <div className="settings-group">
@@ -474,7 +494,7 @@ function LoggingSection() {
       <div className="settings-group settings-group--column" style={{ marginTop: 12 }}>
         <label className="settings-row-label">Obsidian Vault Folder</label>
         <p className="settings-help-text">
-          Notes are written to <code>SlimRDM/</code> and <code>Daily/</code> inside this folder.
+          Transcripts are written to <code>Sessions/</code> inside this folder; Cosmos builds the daily and project notes.
           Required for logging to run.
         </p>
         <div style={{ display: "flex", gap: 6 }}>

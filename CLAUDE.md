@@ -57,4 +57,18 @@ Until the client reruns the capability exchange the server sends no graphics,
 which looks exactly like the EGFX blank screen. `ActiveStageOutput::DeactivateAll`
 must never fall into a catch-all arm.
 
+**Session restore** — `startSessionPersistence()` overwrites the saved snapshot, so
+it must not run until the previous one has been restored or discarded. A pane closed
+by its connection ending must call `markRemoteClose` before `closePane`: a graceful
+reboot kills shells before it kills the app, and without the resulting save delay
+those closes empty the snapshot just before it is needed. Panels mount on first view,
+not on session creation, because connecting while hidden sends the remote a zero size.
+
+**Claude resume** — `commands/claude_panes.rs` matches each local shell to a Claude
+conversation through `~/.claude/sessions/<pid>.json`, which is internal to Claude Code
+and may change; any failure must fall back to a plain shell. A vanished Claude is only
+forgotten after 30s, because a shutdown kills it before it kills us. Staleness is
+measured from the last use of any tab, not from now — comparing with the clock would
+discard the whole workspace after a week away.
+
 **Credential storage** — passwords go in OS keyring under `host:port:username`, not in `slimrdm.json`. Connection record stores a `credentialRef` string.

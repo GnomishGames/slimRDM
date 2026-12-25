@@ -99,6 +99,14 @@ pub fn run() {
             commands::updates::download_and_install_update,
             // Claude session journal
             commands::claude_sessions::sync_claude_sessions_cmd,
+            // Session restore
+            commands::session_restore::session_restore_load,
+            commands::session_restore::session_restore_save,
+            commands::session_restore::session_restore_load_scrollback,
+            commands::session_restore::session_restore_save_scrollback,
+            commands::session_restore::session_restore_clear,
+            commands::claude_panes::trm_claude_conversations,
+            commands::claude_panes::claude_conversation_exists,
         ])
         .run(tauri::generate_context!())
         .expect("error while running SlimRDM");

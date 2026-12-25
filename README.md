@@ -85,6 +85,8 @@ slimrdm/
 - [x] Connection groups, search, themes
 - [x] SSH defaults (port, keepalive, timeout)
 - [x] Behavior settings (copy-on-select, confirm-close, auto-reconnect)
+- [x] Restore sessions, splits and scrollback after a restart
+- [x] Resume Claude Code conversations in restored local terminals
 - [x] Connection import/export (JSON)
 - [x] Session auto-reconnect on disconnect
 - [x] In-app update checker (Settings → About)

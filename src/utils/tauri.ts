@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { TunnelConfig, SessionLogParams, SyncStats } from "../types";
+import { ClaudeConversation, TunnelConfig, SessionLogParams, SyncStats } from "../types";
 
 export const ssh = {
   connect: (params: {
@@ -106,6 +106,13 @@ export const trm = {
 
   disconnect: (sessionId: string) =>
     invoke("trm_disconnect", { sessionId }),
+
+  /** Every running local terminal, with the Claude conversation open in it, if any. */
+  claudeConversations: () =>
+    invoke<Record<string, ClaudeConversation | null>>("trm_claude_conversations"),
+
+  claudeConversationExists: (id: string) =>
+    invoke<boolean>("claude_conversation_exists", { id }),
 };
 
 export const dialog = {
@@ -150,6 +157,17 @@ export const updates = {
 
 export const claude = {
   sync: (vaultPath: string) => invoke<SyncStats>("sync_claude_sessions_cmd", { vaultPath }),
+};
+
+export const sessionRestore = {
+  load: () => invoke<string | null>("session_restore_load"),
+  save: (layout: string, sessionIds: string[]) =>
+    invoke("session_restore_save", { layout, sessionIds }),
+  loadScrollback: (sessionId: string) =>
+    invoke<string | null>("session_restore_load_scrollback", { sessionId }),
+  saveScrollback: (sessionId: string, text: string, redactionPatterns: string[]) =>
+    invoke("session_restore_save_scrollback", { sessionId, text, redactionPatterns }),
+  clear: () => invoke("session_restore_clear"),
 };
 
 export const credentials = {

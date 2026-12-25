@@ -10,6 +10,20 @@ type TrmSessions = Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TrmInput>>>>;
 
 lazy_static::lazy_static! {
     static ref SESSIONS: TrmSessions = Arc::new(Mutex::new(HashMap::new()));
+    static ref SHELLS: Mutex<HashMap<String, Shell>> = Mutex::new(HashMap::new());
+}
+
+/// The shell process behind a running terminal.
+#[derive(Debug, Clone, Copy)]
+pub struct Shell {
+    pub pid: u32,
+    /// Unix time in milliseconds, taken just before the shell was spawned.
+    pub started_at: u64,
+}
+
+/// Running shells by session id.
+pub fn shells() -> HashMap<String, Shell> {
+    SHELLS.lock().unwrap().clone()
 }
 
 #[derive(Debug)]
@@ -81,6 +95,7 @@ pub async fn trm_connect(app: AppHandle, params: TrmConnectParams) -> std::resul
             }
         }
 
+        SHELLS.lock().unwrap().remove(&session_id);
         let mut sessions = SESSIONS.lock().unwrap();
         sessions.remove(&session_id);
     });
@@ -154,8 +169,12 @@ async fn run_trm_session(
     }
 
     let portable_pty::PtyPair { master, slave } = pair;
+    let started_at = chrono::Utc::now().timestamp_millis() as u64;
     let mut child = slave.spawn_command(cmd).map_err(|e| format!("Shell spawn failed: {e}"))?;
     drop(slave);
+    if let Some(pid) = child.process_id() {
+        SHELLS.lock().unwrap().insert(params.session_id.clone(), Shell { pid, started_at });
+    }
 
     let mut reader = master.try_clone_reader().map_err(|e| format!("PTY reader failed: {e}"))?;
     let mut writer = master.take_writer().map_err(|e| format!("PTY writer failed: {e}"))?;
