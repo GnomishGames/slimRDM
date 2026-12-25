@@ -149,7 +149,7 @@ export function useSshTerminal({ sessionId, connection, restored, containerRef }
     termRef.current = term;
     fitAddonRef.current = fitAddon;
 
-    const detachForceSelection = attachForceSelection(containerRef.current);
+    const detachForceSelection = attachForceSelection(containerRef.current, term);
     const stopPersisting = persistScrollback(term, sessionId);
 
     term.onData((data) => { ssh.sendInput(sessionId, data); });

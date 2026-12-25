@@ -1,3 +1,5 @@
+import type { Terminal } from "@xterm/xterm";
+
 // xterm.js only lets a plain click-drag select text when the remote program
 // hasn't enabled mouse tracking (vim, htop, Copilot's TUI, etc. all request
 // it). Otherwise it forwards the raw mouse event to the pty instead of
@@ -9,11 +11,14 @@
 // shiftKey forced true. The clone re-enters this same capture listener, but
 // since its shiftKey is already true it passes straight through untouched.
 //
+// Only while mouse tracking is on: without it xterm reads Shift as "extend the
+// existing selection", so a forced one makes plain drags select nothing.
+//
 // Trade-off: the remote program stops receiving mouse input while this is
 // active — no clicking inside remote TUIs, no mouse-scroll in less/htop.
-export function attachForceSelection(container: HTMLElement): () => void {
+export function attachForceSelection(container: HTMLElement, term: Terminal): () => void {
   const onMouseDown = (ev: MouseEvent) => {
-    if (ev.shiftKey || ev.button !== 0) return;
+    if (ev.shiftKey || ev.button !== 0 || term.modes.mouseTrackingMode === "none") return;
     ev.stopImmediatePropagation();
     ev.preventDefault();
     ev.target?.dispatchEvent(new MouseEvent(ev.type, {

@@ -73,7 +73,7 @@ export function useTrmTerminal({ sessionId, connection, restored, claude, contai
     termRef.current = term;
     fitAddonRef.current = fitAddon;
 
-    const detachForceSelection = attachForceSelection(containerRef.current);
+    const detachForceSelection = attachForceSelection(containerRef.current, term);
     const stopPersisting = persistScrollback(term, sessionId);
 
     term.onData((data) => { trm.sendInput(sessionId, data); });
