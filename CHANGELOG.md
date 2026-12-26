@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [1.10.0] - 2026-12-25
 
 ### Added
 - **Groups can sync with Tailscale** — Edit Group → Tailscale keeps a connection in the group for every device on your tailnet, checked at launch and every minute, with a dot showing which are online. Windows devices are added as RDP and the rest as SSH, using the group's login; phones and this computer are left out. Connections you already have are linked rather than duplicated, your edits are kept, and a device you delete from the group stays deleted.
