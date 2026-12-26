@@ -134,6 +134,7 @@ mod tests {
             auto_connect: false,
             log_sessions: Default::default(),
             allow_legacy_crypto: false,
+            tailscale: None,
         }
     }
 
@@ -150,6 +151,8 @@ mod tests {
             private_key_path: None,
             category_id: category_id.map(Into::into),
             log_sessions: Default::default(),
+            tailscale_sync: false,
+            tailscale_ignored: vec![],
         }
     }
 

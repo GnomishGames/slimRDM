@@ -3,6 +3,7 @@ use serde_json::json;
 
 use crate::store::{Connection, NewConnection, AppStore, new_id, now_ts};
 use crate::error::{SlimError, Result};
+use super::tailscale;
 
 const STORE_KEY: &str = "data";
 
@@ -67,6 +68,7 @@ pub async fn add_connection(app: tauri::AppHandle, connection: NewConnection) ->
         auto_connect: connection.auto_connect,
         log_sessions: connection.log_sessions,
         allow_legacy_crypto: connection.allow_legacy_crypto,
+        tailscale: None,
     };
     store.connections.push(conn.clone());
     save_store(&app, &store).map_err(|e| e.to_string())?;
@@ -74,10 +76,15 @@ pub async fn add_connection(app: tauri::AppHandle, connection: NewConnection) ->
 }
 
 #[tauri::command]
-pub async fn update_connection(app: tauri::AppHandle, connection: Connection) -> std::result::Result<Connection, String> {
+pub async fn update_connection(app: tauri::AppHandle, mut connection: Connection) -> std::result::Result<Connection, String> {
     let mut store = load_store(&app).map_err(|e| e.to_string())?;
     let pos = store.connections.iter().position(|c| c.id == connection.id)
         .ok_or_else(|| format!("Connection {} not found", connection.id))?;
+    let old = store.connections[pos].clone();
+    connection.tailscale = tailscale::link_after_edit(&old, &connection);
+    if connection.group_id != old.group_id {
+        tailscale::ignore_device(&mut store, &old);
+    }
     store.connections[pos] = connection.clone();
     save_store(&app, &store).map_err(|e| e.to_string())?;
     Ok(connection)
@@ -86,6 +93,9 @@ pub async fn update_connection(app: tauri::AppHandle, connection: Connection) ->
 #[tauri::command]
 pub async fn delete_connection(app: tauri::AppHandle, id: String) -> std::result::Result<(), String> {
     let mut store = load_store(&app).map_err(|e| e.to_string())?;
+    if let Some(conn) = store.connections.iter().find(|c| c.id == id).cloned() {
+        tailscale::ignore_device(&mut store, &conn);
+    }
     store.connections.retain(|c| c.id != id);
     save_store(&app, &store).map_err(|e| e.to_string())?;
     Ok(())

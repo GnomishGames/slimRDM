@@ -1,0 +1,498 @@
+//! Keeps groups in step with the devices on the user's tailnet, as reported by
+//! the local Tailscale client.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use super::connections::{load_store, save_store};
+use crate::store::{
+    new_id, now_ts, AppStore, AuthType, Connection, ConnectionType, SyncedFields, TailscaleLink,
+};
+
+const CLI_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Devices that have nothing to connect to.
+const SKIPPED_OS: [&str; 3] = ["android", "ios", "tvos"];
+/// Mullvad exit nodes are listed as peers, by the hundred.
+const MULLVAD_TAG: &str = "tag:mullvad-exit-node";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Status {
+    backend_state: String,
+    #[serde(rename = "MagicDNSSuffix", default)]
+    magic_dns_suffix: String,
+    #[serde(default)]
+    peer: Option<HashMap<String, Peer>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Peer {
+    #[serde(rename = "ID")]
+    id: String,
+    #[serde(default)]
+    host_name: String,
+    #[serde(rename = "DNSName", default)]
+    dns_name: String,
+    #[serde(rename = "OS", default)]
+    os: String,
+    #[serde(rename = "TailscaleIPs", default)]
+    ips: Option<Vec<String>>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    #[serde(default)]
+    online: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Device {
+    id: String,
+    name: String,
+    dns_name: String,
+    ips: Vec<String>,
+    windows: bool,
+    online: bool,
+}
+
+impl Device {
+    fn from_peer(peer: Peer) -> Option<Self> {
+        let os = peer.os.to_lowercase();
+        let mullvad = peer.tags.unwrap_or_default().iter().any(|t| t == MULLVAD_TAG);
+        let ips = peer.ips.unwrap_or_default();
+        if mullvad || SKIPPED_OS.contains(&os.as_str()) || ips.is_empty() {
+            return None;
+        }
+        let dns_name = peer.dns_name.trim_end_matches('.').to_lowercase();
+        let short = dns_name.split('.').next().unwrap_or_default();
+        Some(Self {
+            name: if short.is_empty() { peer.host_name } else { short.to_string() },
+            id: peer.id,
+            dns_name,
+            ips,
+            windows: os == "windows",
+            online: peer.online,
+        })
+    }
+
+    fn is_host(&self, host: &str) -> bool {
+        let host = host.trim().trim_end_matches('.').to_lowercase();
+        !host.is_empty()
+            && (host == self.name.to_lowercase()
+                || host == self.dns_name
+                || self.ips.contains(&host))
+    }
+
+    /// The address rather than the name: it survives a rename and works without MagicDNS.
+    fn fields(&self) -> SyncedFields {
+        SyncedFields { label: self.name.clone(), host: self.ips[0].clone() }
+    }
+}
+
+struct Tailnet {
+    suffix: String,
+    /// Every peer, including those that get no connection.
+    peer_ids: HashSet<String>,
+    devices: Vec<Device>,
+}
+
+impl From<Status> for Tailnet {
+    fn from(status: Status) -> Self {
+        let peers = status.peer.unwrap_or_default();
+        let peer_ids = peers.values().map(|p| p.id.clone()).collect();
+        let mut devices: Vec<_> = peers.into_values().filter_map(Device::from_peer).collect();
+        devices.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        Self { suffix: status.magic_dns_suffix, peer_ids, devices }
+    }
+}
+
+/// Applies the tailnet to every synced group. Returns whether anything changed.
+fn apply(store: &mut AppStore, tailnet: &Tailnet) -> bool {
+    let mut changed = false;
+    let groups: Vec<_> = store.groups.iter().filter(|g| g.tailscale_sync).cloned().collect();
+    for group in groups {
+        for device in &tailnet.devices {
+            let mut present = false;
+            for conn in store.connections.iter_mut() {
+                if conn.group_id.as_ref() != Some(&group.id) {
+                    continue;
+                }
+                match &conn.tailscale {
+                    Some(link) if link.node_id == device.id => {}
+                    None if conn.connection_type != ConnectionType::Trm && device.is_host(&conn.host) => {
+                        conn.tailscale = Some(TailscaleLink {
+                            node_id: device.id.clone(),
+                            tailnet: tailnet.suffix.clone(),
+                            synced: None,
+                            edited: false,
+                        });
+                        changed = true;
+                    }
+                    _ => continue,
+                }
+                present = true;
+                changed |= refresh(conn, device, &tailnet.suffix);
+            }
+            if !present && !group.tailscale_ignored.contains(&device.id) {
+                store.connections.push(connection_for(device, &group.id, group.username.as_deref(), &tailnet.suffix));
+                changed = true;
+            }
+        }
+    }
+    remove_departed(store, tailnet) || changed
+}
+
+/// Follows a device's name and address, except where the user has set their own.
+fn refresh(conn: &mut Connection, device: &Device, tailnet: &str) -> bool {
+    let Some(link) = conn.tailscale.as_mut() else { return false };
+    let mut changed = false;
+    if link.tailnet != tailnet {
+        link.tailnet = tailnet.to_string();
+        changed = true;
+    }
+    let current = device.fields();
+    if let Some(synced) = link.synced.as_mut().filter(|s| **s != current) {
+        if conn.label == synced.label {
+            conn.label = current.label.clone();
+        }
+        if conn.host == synced.host {
+            conn.host = current.host.clone();
+        }
+        *synced = current;
+        changed = true;
+    }
+    changed
+}
+
+/// Drops connections whose device has left the tailnet, if the sync made them
+/// and the user has not touched them.
+fn remove_departed(store: &mut AppStore, tailnet: &Tailnet) -> bool {
+    // A client that has not loaded its peers yet looks like an empty tailnet.
+    if tailnet.peer_ids.is_empty() {
+        return false;
+    }
+    let synced_groups: HashSet<_> =
+        store.groups.iter().filter(|g| g.tailscale_sync).map(|g| g.id.clone()).collect();
+    let jump_hosts: HashSet<_> = store
+        .connections
+        .iter()
+        .filter_map(|c| c.jump_host_id.clone())
+        .chain(store.tunnel_configs.iter().map(|t| t.jump_host_id.clone()))
+        .collect();
+    let before = store.connections.len();
+    store.connections.retain(|conn| {
+        let Some(link) = &conn.tailscale else { return true };
+        link.synced.is_none()
+            || link.edited
+            // Signed in to another tailnet: these devices are out of sight, not gone.
+            || link.tailnet != tailnet.suffix
+            || tailnet.peer_ids.contains(&link.node_id)
+            || jump_hosts.contains(&conn.id)
+            || !conn.group_id.as_ref().is_some_and(|g| synced_groups.contains(g))
+    });
+    store.connections.len() != before
+}
+
+fn connection_for(device: &Device, group_id: &str, username: Option<&str>, tailnet: &str) -> Connection {
+    let synced = device.fields();
+    let (connection_type, port) = if device.windows {
+        (ConnectionType::Rdp, 3389)
+    } else {
+        (ConnectionType::Ssh, 22)
+    };
+    Connection {
+        id: new_id(),
+        label: synced.label.clone(),
+        host: synced.host.clone(),
+        port,
+        username: username.unwrap_or_default().to_string(),
+        connection_type,
+        group_id: Some(group_id.to_string()),
+        auth_type: AuthType::Password,
+        private_key_path: None,
+        credential_ref: None,
+        notes: None,
+        tags: vec![],
+        created_at: now_ts(),
+        last_connected: None,
+        use_group_credentials: true,
+        jump_host_id: None,
+        working_directory: None,
+        shell_path: None,
+        startup_commands: None,
+        auto_connect: false,
+        log_sessions: Default::default(),
+        allow_legacy_crypto: false,
+        tailscale: Some(TailscaleLink {
+            node_id: device.id.clone(),
+            tailnet: tailnet.to_string(),
+            synced: Some(synced),
+            edited: false,
+        }),
+    }
+}
+
+/// Keeps the sync from putting back a device the user took out of its group.
+pub(crate) fn ignore_device(store: &mut AppStore, conn: &Connection) {
+    let Some(link) = &conn.tailscale else { return };
+    if let Some(group) = store.groups.iter_mut().find(|g| Some(&g.id) == conn.group_id.as_ref()) {
+        if group.tailscale_sync && !group.tailscale_ignored.contains(&link.node_id) {
+            group.tailscale_ignored.push(link.node_id.clone());
+        }
+    }
+}
+
+/// The link to store for a connection the user is saving. The backend owns it.
+pub(crate) fn link_after_edit(old: &Connection, new: &Connection) -> Option<TailscaleLink> {
+    let comparable = |c: &Connection| {
+        serde_json::to_value(Connection { tailscale: None, last_connected: None, ..c.clone() }).ok()
+    };
+    let mut link = old.tailscale.clone()?;
+    link.edited |= comparable(old) != comparable(new);
+    Some(link)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClientState {
+    Running,
+    /// Installed, but stopped or signed out.
+    Stopped,
+    Missing,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncResult {
+    pub state: ClientState,
+    /// Whether each device is online, by node ID.
+    pub online: HashMap<String, bool>,
+    pub changed: bool,
+}
+
+fn cli_candidates() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    let installed = std::env::var_os("ProgramFiles")
+        .map(|dir| PathBuf::from(dir).join("Tailscale").join("tailscale.exe"));
+    #[cfg(target_os = "macos")]
+    let installed = Some(PathBuf::from("/Applications/Tailscale.app/Contents/MacOS/Tailscale"));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let installed: Option<PathBuf> = None;
+    installed.into_iter().chain([PathBuf::from("tailscale")]).collect()
+}
+
+/// `None` when Tailscale is not installed.
+async fn read_status() -> Result<Option<Status>, String> {
+    for path in cli_candidates() {
+        let mut cmd = tokio::process::Command::new(&path);
+        cmd.args(["status", "--json"]).stdin(Stdio::null()).kill_on_drop(true);
+        // Without this the macOS app binary opens its window instead.
+        #[cfg(target_os = "macos")]
+        cmd.env("TAILSCALE_BE_CLI", "1");
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let output = match tokio::time::timeout(CLI_TIMEOUT, cmd.output()).await {
+            Err(_) => return Err("Tailscale did not respond".into()),
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Ok(Err(e)) => return Err(format!("Could not run Tailscale: {e}")),
+            Ok(Ok(output)) => output,
+        };
+        return serde_json::from_slice(&output.stdout).map(Some).map_err(|_| {
+            format!("Could not read Tailscale status: {}", String::from_utf8_lossy(&output.stderr).trim())
+        });
+    }
+    Ok(None)
+}
+
+#[tauri::command]
+pub async fn sync_tailscale(app: tauri::AppHandle) -> Result<SyncResult, String> {
+    let idle = |state| SyncResult { state, online: HashMap::new(), changed: false };
+    let Some(status) = read_status().await? else {
+        return Ok(idle(ClientState::Missing));
+    };
+    if status.backend_state != "Running" {
+        return Ok(idle(ClientState::Stopped));
+    }
+    let tailnet = Tailnet::from(status);
+    let mut store = load_store(&app).map_err(|e| e.to_string())?;
+    let changed = apply(&mut store, &tailnet);
+    if changed {
+        save_store(&app, &store).map_err(|e| e.to_string())?;
+    }
+    Ok(SyncResult {
+        state: ClientState::Running,
+        online: tailnet.devices.into_iter().map(|d| (d.id, d.online)).collect(),
+        changed,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Group;
+
+    const STATUS: &str = r#"{
+        "BackendState": "Running",
+        "MagicDNSSuffix": "tail1.ts.net",
+        "Peer": {
+            "k1": {"ID": "n1", "HostName": "web", "DNSName": "web.tail1.ts.net.", "OS": "linux",
+                   "TailscaleIPs": ["100.64.0.1", "fd7a::1"], "Online": true},
+            "k2": {"ID": "n2", "HostName": "DESK", "DNSName": "desk.tail1.ts.net.", "OS": "windows",
+                   "TailscaleIPs": ["100.64.0.2"], "Tags": ["tag:server"], "Online": false},
+            "k3": {"ID": "n3", "HostName": "Phone", "DNSName": "phone.tail1.ts.net.", "OS": "android",
+                   "TailscaleIPs": ["100.64.0.3"], "Online": true},
+            "k4": {"ID": "n4", "HostName": "se-sto", "DNSName": "se-sto.mullvad.ts.net.", "OS": "linux",
+                   "TailscaleIPs": ["100.64.0.4"], "Tags": ["tag:mullvad-exit-node"], "Online": true}
+        }
+    }"#;
+
+    fn tailnet() -> Tailnet {
+        Tailnet::from(serde_json::from_str::<Status>(STATUS).unwrap())
+    }
+
+    fn without(id: &str) -> Tailnet {
+        let mut t = tailnet();
+        t.peer_ids.remove(id);
+        t.devices.retain(|d| d.id != id);
+        t
+    }
+
+    fn store() -> AppStore {
+        let group: Group = serde_json::from_value(serde_json::json!({
+            "id": "g", "name": "Servers", "username": "admin", "tailscaleSync": true
+        }))
+        .unwrap();
+        AppStore { groups: vec![group], ..Default::default() }
+    }
+
+    fn synced_store() -> AppStore {
+        let mut s = store();
+        assert!(apply(&mut s, &tailnet()));
+        s
+    }
+
+    fn by_node<'a>(s: &'a mut AppStore, id: &str) -> &'a mut Connection {
+        s.connections.iter_mut().find(|c| c.tailscale.as_ref().is_some_and(|l| l.node_id == id)).unwrap()
+    }
+
+    fn labels(s: &AppStore) -> Vec<&str> {
+        s.connections.iter().map(|c| c.label.as_str()).collect()
+    }
+
+    /// What `update_connection` does with an edit.
+    fn edit(s: &mut AppStore, id: &str, change: impl FnOnce(&mut Connection)) {
+        let conn = by_node(s, id);
+        let old = conn.clone();
+        change(conn);
+        conn.tailscale = link_after_edit(&old, conn);
+    }
+
+    #[test]
+    fn adds_each_device_with_the_group_login() {
+        let mut s = synced_store();
+        assert_eq!(labels(&s), ["desk", "web"]);
+
+        let web = by_node(&mut s, "n1").clone();
+        assert_eq!((web.host.as_str(), web.port), ("100.64.0.1", 22));
+        assert_eq!(web.connection_type, ConnectionType::Ssh);
+        assert_eq!(web.username, "admin");
+        assert!(web.use_group_credentials);
+
+        let desk = by_node(&mut s, "n2");
+        assert_eq!((desk.connection_type.clone(), desk.port), (ConnectionType::Rdp, 3389));
+    }
+
+    #[test]
+    fn a_second_sync_changes_nothing() {
+        assert!(!apply(&mut synced_store(), &tailnet()));
+    }
+
+    #[test]
+    fn groups_without_the_setting_are_left_alone() {
+        let mut s = store();
+        s.groups[0].tailscale_sync = false;
+        assert!(!apply(&mut s, &tailnet()));
+        assert!(s.connections.is_empty());
+    }
+
+    #[test]
+    fn links_an_existing_connection_instead_of_duplicating_it() {
+        for host in ["100.64.0.1", "web", "WEB.tail1.ts.net", "fd7a::1"] {
+            let mut s = synced_store();
+            let conn = by_node(&mut s, "n1");
+            conn.tailscale = None;
+            conn.label = "My web box".into();
+            conn.host = host.into();
+
+            assert!(apply(&mut s, &tailnet()));
+            assert_eq!(labels(&s), ["desk", "My web box"], "{host}");
+
+            // It is the user's own, so it stays when the device goes.
+            assert!(!apply(&mut s, &without("n1")));
+        }
+    }
+
+    #[test]
+    fn follows_a_rename_but_keeps_the_users_own_name() {
+        let mut renamed = tailnet();
+        for d in &mut renamed.devices {
+            d.name = format!("{}-new", d.name);
+        }
+        let mut s = synced_store();
+        edit(&mut s, "n1", |c| c.label = "Shop".into());
+
+        assert!(apply(&mut s, &renamed));
+        assert_eq!(labels(&s), ["desk-new", "Shop"]);
+    }
+
+    #[test]
+    fn removes_a_departed_device_only_if_untouched() {
+        let mut s = synced_store();
+        assert!(apply(&mut s, &without("n1")));
+        assert_eq!(labels(&s), ["desk"]);
+
+        let mut s = synced_store();
+        edit(&mut s, "n1", |c| c.startup_commands = Some("htop".into()));
+        assert!(!apply(&mut s, &without("n1")));
+
+        let mut s = synced_store();
+        let web = by_node(&mut s, "n1").id.clone();
+        by_node(&mut s, "n2").jump_host_id = Some(web);
+        assert!(!apply(&mut s, &without("n1")));
+    }
+
+    #[test]
+    fn connecting_does_not_count_as_an_edit() {
+        let mut s = synced_store();
+        edit(&mut s, "n1", |c| c.last_connected = Some(1));
+        assert!(!by_node(&mut s, "n1").tailscale.as_ref().unwrap().edited);
+    }
+
+    #[test]
+    fn another_or_unloaded_tailnet_removes_nothing() {
+        let mut s = synced_store();
+        let mut other = without("n1");
+        other.suffix = "tail2.ts.net".into();
+        other.devices.clear();
+        assert!(!apply(&mut s, &other));
+
+        let empty = r#"{"BackendState": "Running", "MagicDNSSuffix": "tail1.ts.net", "Peer": null}"#;
+        assert!(!apply(&mut s, &Tailnet::from(serde_json::from_str::<Status>(empty).unwrap())));
+        assert_eq!(s.connections.len(), 2);
+    }
+
+    #[test]
+    fn a_device_the_user_took_out_stays_out() {
+        let mut s = synced_store();
+        let gone = by_node(&mut s, "n1").clone();
+        s.connections.retain(|c| c.id != gone.id);
+        ignore_device(&mut s, &gone);
+
+        assert!(!apply(&mut s, &tailnet()));
+        assert_eq!(labels(&s), ["desk"]);
+    }
+}

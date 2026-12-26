@@ -425,6 +425,7 @@ function ConnectionItem({
   const setActiveSession = useAppStore((s) => s.setActiveSession);
   const groups = useAppStore((s) => s.groups);
   const connStatus = session?.status ?? "idle";
+  const online = useAppStore((s) => conn.tailscale ? s.tailscale?.online[conn.tailscale.nodeId] : undefined);
 
   // Highlight the item when its session belongs to the tab currently on screen
   // (mirrors the .tab--active accent in SessionTabs). With splits, every pane in
@@ -481,6 +482,14 @@ function ConnectionItem({
               )}
             </span>
           </span>
+          {online !== undefined && (
+            <span
+              className={clsx("conn-online-dot", online && "conn-online-dot--on")}
+              role="img"
+              aria-label={online ? "Online in Tailscale" : "Offline in Tailscale"}
+              title={online ? "Online in Tailscale" : "Offline in Tailscale"}
+            />
+          )}
         </button>
 
         {showMenu && (

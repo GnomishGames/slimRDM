@@ -23,6 +23,8 @@ pub async fn add_group(app: tauri::AppHandle, group: NewGroup) -> std::result::R
         private_key_path: None,
         category_id: group.category_id,
         log_sessions: Default::default(),
+        tailscale_sync: false,
+        tailscale_ignored: vec![],
     };
     store.groups.push(g.clone());
     save_store(&app, &store).map_err(|e| e.to_string())?;
@@ -44,6 +46,11 @@ pub async fn update_group(app: tauri::AppHandle, group: UpdateGroup) -> std::res
     g.private_key_path = group.private_key_path;
     g.category_id = group.category_id;
     g.log_sessions = group.log_sessions;
+    // Switching the sync on again starts over, removed devices included.
+    if group.tailscale_sync && !g.tailscale_sync {
+        g.tailscale_ignored.clear();
+    }
+    g.tailscale_sync = group.tailscale_sync;
     let updated = g.clone();
     save_store(&app, &store).map_err(|e| e.to_string())?;
     Ok(updated)

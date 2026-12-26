@@ -20,6 +20,8 @@ import {
   dropStale, parseSnapshot, restoreSnapshot, SessionLayout, STALE_AFTER_DAYS,
 } from "./utils/sessionSnapshot";
 
+const TAILSCALE_SYNC_MS = 60_000;
+
 export default function App() {
   const {
     loadConnections, loadGroups, loadCategories,
@@ -28,6 +30,7 @@ export default function App() {
     updateTunnelRuntime, clearTunnelRuntime, loadTunnelConfigs,
     setSearchQuery,
   } = useAppStore();
+  const syncsTailscale = useAppStore((s) => s.groups.some((g) => g.tailscaleSync));
   const loadSettings = useSettingsStore((s) => s.load);
   const toastMessage = useToastStore((s) => s.message);
 
@@ -148,6 +151,14 @@ export default function App() {
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, []);
+
+  useEffect(() => {
+    if (!syncsTailscale) return;
+    const { syncTailscale } = useAppStore.getState();
+    syncTailscale();
+    const timer = setInterval(syncTailscale, TAILSCALE_SYNC_MS);
+    return () => clearInterval(timer);
+  }, [syncsTailscale]);
 
   // Tab/pane cycling:
   //   Ctrl+Tab / Ctrl+Shift+Tab → cycle primary sessions (tabs)

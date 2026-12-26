@@ -71,4 +71,11 @@ forgotten after 30s, because a shutdown kills it before it kills us. Staleness i
 measured from the last use of any tab, not from now — comparing with the clock would
 discard the whole workspace after a week away.
 
+**Tailscale sync** — `commands/tailscale.rs` reads `tailscale status --json`. The backend
+owns `Connection.tailscale`; `update_connection` ignores what the frontend sends for it.
+A device is removed only when the client is running, lists at least one peer, and is on
+the same tailnet as before: a client that is still starting or signed in to another
+account otherwise looks like every device was deleted. Deleting or moving a synced
+connection must go through `ignore_device`, or the next sync puts it back.
+
 **Credential storage** — passwords go in OS keyring under `host:port:username`, not in `slimrdm.json`. Connection record stores a `credentialRef` string.
