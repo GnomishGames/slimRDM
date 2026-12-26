@@ -7,6 +7,7 @@ import { UnlistenFn, listen } from "@tauri-apps/api/event";
 import { ssh, clipboard } from "../utils/tauri";
 import { getTheme } from "../utils/terminalThemes";
 import { createLinkHandler } from "../utils/linkHandler";
+import { registerPathLinks } from "../utils/pathLinks";
 import { attachForceSelection } from "../utils/forceSelectionMouse";
 import { markRemoteClose, persistScrollback, replayScrollback } from "../utils/sessionPersistence";
 import { useAppStore } from "../store/appStore";
@@ -127,6 +128,7 @@ export function useSshTerminal({ sessionId, connection, restored, containerRef }
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
     term.loadAddon(new WebLinksAddon(createLinkHandler(term)));
+    registerPathLinks(term);
     term.open(containerRef.current);
 
     // Renderer is user-selectable. WebGL keeps up with full-screen TUI redraws

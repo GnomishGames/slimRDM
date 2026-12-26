@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- **Click a file path to copy it** — in SSH and local terminals, the same as web links. A path with spaces has to be in quotes to be recognised.
+
 ## [1.10.0] - 2026-12-25
 
 ### Added
