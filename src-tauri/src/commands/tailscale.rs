@@ -275,15 +275,14 @@ pub struct SyncResult {
 }
 
 fn cli_candidates() -> Vec<PathBuf> {
-    let mut paths = Vec::new();
     #[cfg(windows)]
-    if let Some(dir) = std::env::var_os("ProgramFiles") {
-        paths.push(PathBuf::from(dir).join("Tailscale").join("tailscale.exe"));
-    }
+    let installed = std::env::var_os("ProgramFiles")
+        .map(|dir| PathBuf::from(dir).join("Tailscale").join("tailscale.exe"));
     #[cfg(target_os = "macos")]
-    paths.push(PathBuf::from("/Applications/Tailscale.app/Contents/MacOS/Tailscale"));
-    paths.push(PathBuf::from("tailscale"));
-    paths
+    let installed = Some(PathBuf::from("/Applications/Tailscale.app/Contents/MacOS/Tailscale"));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let installed: Option<PathBuf> = None;
+    installed.into_iter().chain([PathBuf::from("tailscale")]).collect()
 }
 
 /// `None` when Tailscale is not installed.
