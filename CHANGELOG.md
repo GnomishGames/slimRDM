@@ -1,9 +1,12 @@
 # Changelog
 
-## [Unreleased]
+## [1.11.0] - 2026-12-25
 
 ### Added
 - **Click a file path to copy it** — in SSH and local terminals, the same as web links. A path with spaces has to be in quotes to be recognised.
+
+### Changed
+- **Newer SSH and RDP libraries** — russh 0.67 and ironrdp 0.19, which clear six known security advisories.
 
 ## [1.10.0] - 2026-12-25
 
