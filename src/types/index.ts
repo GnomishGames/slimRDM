@@ -39,7 +39,7 @@ export interface Connection {
   logSessions?: LogMode;
   allowLegacyCrypto?: boolean;
   /** Set by the backend when this is a device on a synced tailnet. */
-  tailscale?: { nodeId: string };
+  tailscale?: { nodeId: string } | null;
 }
 
 export interface TailscaleStatus {
