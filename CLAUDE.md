@@ -56,9 +56,9 @@ wraps those pixels onto the next row.
 `PATCH (slimRDM)` in `src/client/encrypted.rs`; carry them over. Three things compile
 fine and break users anyway, so keep their tests in `commands/ssh.rs`: known-host
 fingerprints are stored without the `SHA256:` prefix, and a format change refuses every
-known server as a changed key; the session loop must keep reading `channel.wait()` or
-output freezes after about 2 MB; and algorithm lists are spelled out because russh drops
-old ones from its defaults. russh and ironrdp pin the same pre-release crypto crates, so
+known server as a changed key; the session loop must keep reading `channel.wait()`, even
+while it is sending, or the session freezes after about 2 MB; and algorithm lists are
+spelled out because russh drops old ones from its defaults. russh and ironrdp pin the same pre-release crypto crates, so
 they usually have to be upgraded together.
 
 **Server Deactivate All** — sent when a client reconnects to an existing session.

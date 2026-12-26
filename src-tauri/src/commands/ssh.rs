@@ -282,39 +282,43 @@ pub(crate) async fn key_login<H: russh::client::Handler>(
 /// Process input from the frontend until the server sends EOF (true) or the user
 /// disconnects (false).
 async fn pump(
-    channel: &mut russh::Channel<russh::client::Msg>,
+    channel: russh::Channel<russh::client::Msg>,
     input_rx: &mut mpsc::UnboundedReceiver<SshInput>,
     close_rx: &mut mpsc::UnboundedReceiver<()>,
 ) -> std::result::Result<bool, String> {
-    let mut open = true;
-    loop {
-        tokio::select! {
-            msg = input_rx.recv() => {
-                match msg {
-                    Some(SshInput::Data(data)) => {
-                        channel.data(data.as_bytes())
-                            .await
-                            .map_err(|e| format!("Send failed: {}", e))?;
-                    }
-                    Some(SshInput::Resize { cols, rows }) => {
-                        channel.window_change(cols as u32, rows as u32, 0, 0)
-                            .await
-                            .map_err(|e| format!("Resize failed: {}", e))?;
-                    }
-                    Some(SshInput::Disconnect) | None => {
-                        let _ = channel.eof().await;
-                        return Ok(false);
-                    }
+    let (mut output, input) = channel.split();
+    let send = async {
+        loop {
+            match input_rx.recv().await {
+                Some(SshInput::Data(data)) => {
+                    input.data(data.as_bytes())
+                        .await
+                        .map_err(|e| format!("Send failed: {}", e))?;
+                }
+                Some(SshInput::Resize { cols, rows }) => {
+                    input.window_change(cols as u32, rows as u32, 0, 0)
+                        .await
+                        .map_err(|e| format!("Resize failed: {}", e))?;
+                }
+                Some(SshInput::Disconnect) | None => {
+                    let _ = input.eof().await;
+                    return Ok(false);
                 }
             }
-            // Output reaches the terminal through the handler, but russh also queues it here
-            // and only lets the server send more as it is read. Left unread, a session
-            // freezes for good after about 2 MB of output.
-            msg = channel.wait(), if open => open = msg.is_some(),
-            _ = close_rx.recv() => {
-                return Ok(true);
-            }
         }
+    };
+    // Output reaches the terminal through the handler, but russh also queues it here
+    // and only lets the server send more as it is read. Left unread, a session
+    // freezes for good after about 2 MB of output. It is read alongside sending, not
+    // between sends: a large paste waits for the server, which may be waiting for us.
+    let drain = async {
+        while output.wait().await.is_some() {}
+        std::future::pending::<()>().await
+    };
+    tokio::select! {
+        result = send => result,
+        _ = drain => unreachable!(),
+        _ = close_rx.recv() => Ok(true),
     }
 }
 
@@ -571,7 +575,7 @@ async fn run_ssh_session(
         }
     }
 
-    pump(&mut channel, input_rx, &mut close_rx).await
+    pump(channel, input_rx, &mut close_rx).await
 }
 
 #[tauri::command]
@@ -610,7 +614,7 @@ mod tests {
     use super::*;
     use russh::keys::{Algorithm, EcdsaCurve, PrivateKey, PublicKeyOrCertificate};
     use russh::server::{self, Auth, Msg, Response, Session};
-    use russh::{client, cipher, kex, mac, Channel, ChannelId, MethodSet, Preferred};
+    use russh::{client, cipher, kex, mac, Channel, ChannelId, ChannelMsg, MethodSet, Preferred};
     use std::time::Duration;
 
     const PASSWORD: &str = "correct horse";
@@ -624,6 +628,8 @@ mod tests {
         /// Offers only keyboard-interactive.
         KeyboardInteractive,
         PublicKey,
+        /// Takes the password, then sends all input back, reading no more until it has.
+        Echo,
     }
 
     struct Server(Login);
@@ -649,7 +655,7 @@ mod tests {
 
         async fn auth_password(&mut self, _: &str, password: &str) -> Result<Auth, Self::Error> {
             Ok(match self.0 {
-                Login::NoMethodsListed if password == PASSWORD => Auth::Accept,
+                Login::NoMethodsListed | Login::Echo if password == PASSWORD => Auth::Accept,
                 Login::PromptsForPassword => prompt(),
                 _ => refuse(None),
             })
@@ -683,21 +689,36 @@ mod tests {
 
         async fn channel_open_session(
             &mut self,
-            _: Channel<Msg>,
+            mut channel: Channel<Msg>,
             reply: server::ChannelOpenHandle,
             _: &mut Session,
         ) -> Result<(), Self::Error> {
             reply.accept().await;
+            if self.0 == Login::Echo {
+                tokio::spawn(async move {
+                    let mut left = CHUNKS * CHUNK_SIZE;
+                    while left > 0 {
+                        if let Some(ChannelMsg::Data { data }) = channel.wait().await {
+                            left -= data.len();
+                            channel.data(&data[..]).await.unwrap();
+                        }
+                    }
+                    channel.eof().await.unwrap();
+                });
+            }
             Ok(())
         }
 
-        /// Any input makes the server print a lot and then hang up.
+        /// Unless it echoes, any input makes the server print a lot and then hang up.
         async fn data(
             &mut self,
             channel: ChannelId,
             _: &[u8],
             session: &mut Session,
         ) -> Result<(), Self::Error> {
+            if self.0 == Login::Echo {
+                return Ok(());
+            }
             let handle = session.handle();
             tokio::spawn(async move {
                 for _ in 0..CHUNKS {
@@ -709,8 +730,8 @@ mod tests {
         }
     }
 
-    /// Together, more than the receive window (2 MB).
-    const CHUNKS: usize = 300;
+    /// Together, more than the receive windows of both sides (2 MB each).
+    const CHUNKS: usize = 500;
     const CHUNK_SIZE: usize = 16 * 1024;
 
     struct Client {
@@ -747,7 +768,8 @@ mod tests {
         config.keys = vec![key];
         config.preferred = server;
         config.auth_rejection_time = Duration::ZERO;
-        let (near, far) = tokio::io::duplex(1 << 16);
+        // Holds a whole test's traffic: russh doesn't read while it waits to write.
+        let (near, far) = tokio::io::duplex(1 << 24);
         tokio::spawn(async move {
             if let Ok(running) = server::run_stream(Arc::new(config), far, Server(login)).await {
                 let _ = running.await;
@@ -832,10 +854,23 @@ mod tests {
     async fn long_output_does_not_stall_the_session() {
         let mut c = modern(Login::NoMethodsListed).await;
         assert_eq!(within(password_login(&mut c.session, "u", PASSWORD)).await, Ok(true));
-        let mut channel = c.session.channel_open_session().await.unwrap();
+        let channel = c.session.channel_open_session().await.unwrap();
         let (input_tx, mut input_rx) = mpsc::unbounded_channel();
         input_tx.send(SshInput::Data("go\r".into())).unwrap();
-        let ended = within(pump(&mut channel, &mut input_rx, &mut c.close_rx)).await;
+        let ended = within(pump(channel, &mut input_rx, &mut c.close_rx)).await;
+        assert_eq!(ended, Ok(true));
+        assert_eq!(*c.received.lock().unwrap(), CHUNKS * CHUNK_SIZE);
+    }
+
+    /// The server stops taking input once its echo has filled our receive window.
+    #[tokio::test]
+    async fn a_large_paste_that_is_echoed_does_not_stall_the_session() {
+        let mut c = modern(Login::Echo).await;
+        assert_eq!(within(password_login(&mut c.session, "u", PASSWORD)).await, Ok(true));
+        let channel = c.session.channel_open_session().await.unwrap();
+        let (input_tx, mut input_rx) = mpsc::unbounded_channel();
+        input_tx.send(SshInput::Data("x".repeat(CHUNKS * CHUNK_SIZE))).unwrap();
+        let ended = within(pump(channel, &mut input_rx, &mut c.close_rx)).await;
         assert_eq!(ended, Ok(true));
         assert_eq!(*c.received.lock().unwrap(), CHUNKS * CHUNK_SIZE);
     }
