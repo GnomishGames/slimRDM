@@ -46,6 +46,13 @@ fn save(hosts: &HashMap<String, String>) {
     }
 }
 
+/// SHA-256 of the host key as bare base64. Stored entries have this exact form: with
+/// the usual `SHA256:` prefix, every known host would be refused as a changed key.
+pub fn fingerprint(key: &russh::keys::PublicKey) -> String {
+    let fp = key.fingerprint(russh::keys::HashAlg::Sha256).to_string();
+    fp.strip_prefix("SHA256:").unwrap_or(&fp).to_string()
+}
+
 /// Trust-on-first-use host key check.
 /// - Unknown host: stores the fingerprint and returns Ok(true).
 /// - Known host, key matches: returns Ok(true).

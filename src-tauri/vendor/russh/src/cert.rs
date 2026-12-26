@@ -1,62 +1,95 @@
-use ssh_encoding::Encode;
-use ssh_key::{Algorithm, Certificate, EcdsaCurve};
+use ssh_key::{Certificate, HashAlg, PublicKey};
+#[cfg(not(target_arch = "wasm32"))]
+use {
+    crate::helpers::AlgorithmExt, ssh_encoding::Decode, ssh_key::Algorithm,
+    ssh_key::public::KeyData,
+};
 
-use crate::key::PubKey;
-use crate::keys::encoding::Encoding;
-use crate::negotiation::Named;
-use crate::CryptoVec;
+use crate::keys::key::PrivateKeyWithHashAlg;
 
-/// OpenSSH certificate for DSA public key
-const CERT_DSA: &str = "ssh-dss-cert-v01@openssh.com";
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum PublicKeyOrCertificate {
+    PublicKey {
+        key: PublicKey,
+        hash_alg: Option<HashAlg>,
+    },
+    Certificate(Certificate),
+}
 
-/// OpenSSH certificate for ECDSA (NIST P-256) public key
-const CERT_ECDSA_SHA2_P256: &str = "ecdsa-sha2-nistp256-cert-v01@openssh.com";
-
-/// OpenSSH certificate for ECDSA (NIST P-384) public key
-const CERT_ECDSA_SHA2_P384: &str = "ecdsa-sha2-nistp384-cert-v01@openssh.com";
-
-/// OpenSSH certificate for ECDSA (NIST P-521) public key
-const CERT_ECDSA_SHA2_P521: &str = "ecdsa-sha2-nistp521-cert-v01@openssh.com";
-
-/// OpenSSH certificate for Ed25519 public key
-const CERT_ED25519: &str = "ssh-ed25519-cert-v01@openssh.com";
-
-/// OpenSSH certificate with RSA public key
-const CERT_RSA: &str = "ssh-rsa-cert-v01@openssh.com";
-
-/// OpenSSH certificate for ECDSA (NIST P-256) U2F/FIDO security key
-const CERT_SK_ECDSA_SHA2_P256: &str = "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com";
-
-/// OpenSSH certificate for Ed25519 U2F/FIDO security key
-const CERT_SK_SSH_ED25519: &str = "sk-ssh-ed25519-cert-v01@openssh.com";
-
-/// None
-const NONE: &str = "none";
-
-impl PubKey for Certificate {
-    fn push_to(&self, buffer: &mut CryptoVec) {
-        let mut cert_encoded = Vec::new();
-        let _ = self.encode(&mut cert_encoded);
-
-        buffer.extend_ssh_string(&cert_encoded);
+/// Certificates are equal if identical. Plain keys are compared by key
+/// data only, ignoring the comment and `hash_alg`. A certificate never
+/// equals a plain key, even the key it certifies
+impl PartialEq for PublicKeyOrCertificate {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::PublicKey { key: a, .. }, Self::PublicKey { key: b, .. }) => {
+                a.key_data() == b.key_data()
+            }
+            (Self::Certificate(a), Self::Certificate(b)) => a == b,
+            _ => false,
+        }
     }
 }
 
-impl Named for Certificate {
-    fn name(&self) -> &'static str {
-        match self.algorithm() {
-            Algorithm::Dsa => CERT_DSA,
-            Algorithm::Ecdsa { curve } => match curve {
-                EcdsaCurve::NistP256 => CERT_ECDSA_SHA2_P256,
-                EcdsaCurve::NistP384 => CERT_ECDSA_SHA2_P384,
-                EcdsaCurve::NistP521 => CERT_ECDSA_SHA2_P521,
-            },
-            Algorithm::Ed25519 => CERT_ED25519,
-            Algorithm::Rsa { .. } => CERT_RSA,
-            Algorithm::SkEcdsaSha2NistP256 => CERT_SK_ECDSA_SHA2_P256,
-            Algorithm::SkEd25519 => CERT_SK_SSH_ED25519,
-            Algorithm::Other(_) => NONE,
-            _ => NONE,
+impl Eq for PublicKeyOrCertificate {}
+
+impl From<&PrivateKeyWithHashAlg> for PublicKeyOrCertificate {
+    fn from(key: &PrivateKeyWithHashAlg) -> Self {
+        PublicKeyOrCertificate::PublicKey {
+            key: key.public_key().clone(),
+            hash_alg: key.hash_alg(),
+        }
+    }
+}
+
+impl From<Certificate> for PublicKeyOrCertificate {
+    fn from(cert: Certificate) -> Self {
+        PublicKeyOrCertificate::Certificate(cert)
+    }
+}
+
+impl From<PublicKey> for PublicKeyOrCertificate {
+    fn from(key: PublicKey) -> Self {
+        PublicKeyOrCertificate::PublicKey {
+            key,
+            hash_alg: None,
+        }
+    }
+}
+
+impl PublicKeyOrCertificate {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn decode(pubkey_algo: &str, buf: &[u8]) -> Result<Self, ssh_key::Error> {
+        crate::keys::key::check_cert_nesting(buf)?;
+        let mut reader = ssh_encoding::Decoder::new(buf)?;
+        match Algorithm::new_certificate_ext(pubkey_algo) {
+            Ok(Algorithm::Other(_)) | Err(ssh_key::Error::Encoding(_)) => {
+                // Did not match a known cert algorithm
+                Ok(PublicKeyOrCertificate::PublicKey {
+                    key: KeyData::decode(&mut reader)?.into(),
+                    hash_alg: Algorithm::new(pubkey_algo)?.hash_alg(),
+                })
+            }
+            _ => Ok(PublicKeyOrCertificate::Certificate(Certificate::decode(
+                &mut reader,
+            )?)),
+        }
+    }
+
+    pub fn public_key(&self) -> PublicKey {
+        match self {
+            PublicKeyOrCertificate::PublicKey { key, .. } => key.clone(),
+            PublicKeyOrCertificate::Certificate(cert) => {
+                PublicKey::new(cert.public_key().clone(), "")
+            }
+        }
+    }
+
+    pub fn certificate(&self) -> Option<&Certificate> {
+        match self {
+            PublicKeyOrCertificate::PublicKey { .. } => None,
+            PublicKeyOrCertificate::Certificate(cert) => Some(cert),
         }
     }
 }

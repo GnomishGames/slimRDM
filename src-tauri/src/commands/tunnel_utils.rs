@@ -24,28 +24,31 @@ pub async fn open_jump_channel(
     target_port: u16,
 ) -> Result<tokio::io::DuplexStream, String> {
     use russh::{client, ChannelMsg};
-    use russh_keys::key;
-    use async_trait::async_trait;
+    use russh::keys::PublicKeyOrCertificate;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     struct JumpHostHandler {
         host: String,
     }
 
-    #[async_trait]
     impl client::Handler for JumpHostHandler {
         type Error = russh::Error;
         async fn check_server_key(
             &mut self,
-            server_public_key: &key::PublicKey,
+            server_public_key: &PublicKeyOrCertificate,
         ) -> Result<bool, Self::Error> {
-            let fp = server_public_key.fingerprint();
+            let PublicKeyOrCertificate::PublicKey { key, .. } = server_public_key else {
+                return Ok(false);
+            };
+            let fp = crate::commands::known_hosts::fingerprint(key);
             crate::commands::known_hosts::check_or_store(&self.host, &fp)
                 .map_err(|e| russh::Error::from(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, e)))
         }
     }
 
-    let config = Arc::new(client::Config::default());
+    let mut config = client::Config::default();
+    config.preferred = crate::commands::ssh::preferred(false);
+    let config = Arc::new(config);
     let mut session = client::connect(
         config,
         format!("{}:{}", params.host, params.port),
@@ -63,6 +66,7 @@ pub async fn open_jump_channel(
                 .authenticate_password(&params.username, &pw)
                 .await
                 .map_err(|e| format!("Jump host auth failed: {e}"))?
+                .success()
         }
         AuthType::PublicKey => {
             let path = params
@@ -70,12 +74,9 @@ pub async fn open_jump_channel(
                 .as_deref()
                 .ok_or("No private key path provided for jump host")?;
             let passphrase = params.private_key_passphrase.as_deref();
-            let key_pair = russh_keys::load_secret_key(path, passphrase)
-                .map_err(|e| format!("Jump host key load failed: {e}"))?;
-            session
-                .authenticate_publickey(&params.username, Arc::new(key_pair))
+            crate::commands::ssh::key_login(&mut session, &params.username, path, passphrase)
                 .await
-                .map_err(|e| format!("Jump host key auth failed: {e}"))?
+                .map_err(|e| format!("Jump host: {e}"))?
         }
         AuthType::Agent => {
             return Err("SSH agent auth not supported for jump host".into());

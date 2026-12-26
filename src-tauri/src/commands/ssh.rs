@@ -142,95 +142,204 @@ pub async fn ssh_connect(app: AppHandle, params: SshConnectParams) -> std::resul
     Ok(())
 }
 
+/// Algorithms to offer, strongest first. With `allow_legacy`, include the SHA-1 KEX
+/// algorithms, ssh-rsa host keys and CBC ciphers needed for legacy devices (Cisco
+/// switches etc.). Modern servers negotiate the strongest mutually-supported algorithm,
+/// so adding these is safe when explicitly opted in.
+pub(crate) fn preferred(allow_legacy: bool) -> russh::Preferred {
+    use russh::keys::{Algorithm, EcdsaCurve, HashAlg};
+    use russh::{cipher, kex, mac, Preferred};
+
+    let mut kex = vec![
+        kex::CURVE25519,
+        kex::CURVE25519_PRE_RFC_8731,
+        kex::DH_G16_SHA512,
+        kex::DH_G14_SHA256,
+        kex::EXTENSION_SUPPORT_AS_CLIENT,
+        kex::EXTENSION_SUPPORT_AS_SERVER,
+        kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+        kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
+    ];
+    let mut key = vec![
+        Algorithm::Ed25519,
+        Algorithm::Ecdsa { curve: EcdsaCurve::NistP256 },
+        Algorithm::Ecdsa { curve: EcdsaCurve::NistP521 },
+        Algorithm::Rsa { hash: Some(HashAlg::Sha256) },
+        Algorithm::Rsa { hash: Some(HashAlg::Sha512) },
+    ];
+    let mut cipher = vec![
+        cipher::CHACHA20_POLY1305,
+        cipher::AES_256_GCM,
+        cipher::AES_256_CTR,
+        cipher::AES_192_CTR,
+        cipher::AES_128_CTR,
+    ];
+    if allow_legacy {
+        kex.extend([kex::DH_G14_SHA1, kex::DH_G1_SHA1]);
+        key.push(Algorithm::Rsa { hash: None });
+        cipher.extend([cipher::AES_256_CBC, cipher::AES_192_CBC, cipher::AES_128_CBC]);
+    }
+    Preferred {
+        kex: Cow::Owned(kex),
+        key: Cow::Owned(key),
+        cipher: Cow::Owned(cipher),
+        // Listed in full because russh's own default leaves out the SHA-1 MACs, which
+        // are the only ones some older servers have.
+        mac: Cow::Borrowed(&[
+            mac::HMAC_SHA512_ETM,
+            mac::HMAC_SHA256_ETM,
+            mac::HMAC_SHA512,
+            mac::HMAC_SHA256,
+            mac::HMAC_SHA1_ETM,
+            mac::HMAC_SHA1,
+        ]),
+        ..Preferred::DEFAULT
+    }
+}
+
+/// Log in with a password, however the server wants to be given it.
+async fn password_login<H: russh::client::Handler>(
+    session: &mut russh::client::Handle<H>,
+    username: &str,
+    pw: &str,
+) -> std::result::Result<bool, String> {
+    use russh::client::KeyboardInteractiveAuthResponse as Response;
+
+    // Step 1: try "none" auth. OpenSSH always does this first; some devices
+    // (e.g. switches with no local password configured) accept it outright.
+    let none_result = session
+        .authenticate_none(username)
+        .await
+        .map_err(|e| format!("Auth failed: {}", e))?;
+    if none_result.success() {
+        ssh_log("Auth succeeded via none");
+        return Ok(true);
+    }
+
+    // Step 2: password auth. For Ubuntu+PAM servers that respond with
+    // INFO_REQUEST instead of SUCCESS/FAILURE, russh responds to the
+    // prompt inline using the stored password (see vendor/russh patch).
+    let pw_result = session
+        .authenticate_password(username, pw)
+        .await
+        .map_err(|e| format!("Auth failed: {}", e))?;
+    if pw_result.success() {
+        return Ok(true);
+    }
+
+    // Step 3: keyboard-interactive fallback for servers that only
+    // advertise keyboard-interactive (not password) method.
+    let mut ki = session
+        .authenticate_keyboard_interactive_start(username, None)
+        .await
+        .map_err(|e| format!("Auth failed: {}", e))?;
+    loop {
+        match ki {
+            Response::Success => return Ok(true),
+            Response::Failure { .. } => return Ok(false),
+            Response::InfoRequest { prompts, .. } => {
+                let responses: Vec<String> = prompts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| if i == 0 { pw.to_string() } else { String::new() })
+                    .collect();
+                ki = session
+                    .authenticate_keyboard_interactive_respond(responses)
+                    .await
+                    .map_err(|e| format!("Auth failed: {}", e))?;
+            }
+        }
+    }
+}
+
+/// Log in with a private key file.
+pub(crate) async fn key_login<H: russh::client::Handler>(
+    session: &mut russh::client::Handle<H>,
+    username: &str,
+    path: &str,
+    passphrase: Option<&str>,
+) -> std::result::Result<bool, String> {
+    use russh::keys::{load_secret_key, HashAlg, PrivateKeyWithHashAlg};
+
+    let key = load_secret_key(path, passphrase).map_err(|e| format!("Key load failed: {}", e))?;
+    // Only RSA keys use the hash. A server that doesn't say what it accepts gets SHA-256.
+    let hash = if key.algorithm().is_rsa() {
+        session
+            .best_supported_rsa_hash()
+            .await
+            .map_err(|e| format!("Key auth failed: {}", e))?
+            .unwrap_or(Some(HashAlg::Sha256))
+    } else {
+        None
+    };
+    session
+        .authenticate_publickey(username, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
+        .await
+        .map(|r| r.success())
+        .map_err(|e| format!("Key auth failed: {}", e))
+}
+
+/// Process input from the frontend until the server sends EOF (true) or the user
+/// disconnects (false).
+async fn pump(
+    channel: russh::Channel<russh::client::Msg>,
+    input_rx: &mut mpsc::UnboundedReceiver<SshInput>,
+    close_rx: &mut mpsc::UnboundedReceiver<()>,
+) -> std::result::Result<bool, String> {
+    let (mut output, input) = channel.split();
+    let send = async {
+        loop {
+            match input_rx.recv().await {
+                Some(SshInput::Data(data)) => {
+                    input.data(data.as_bytes())
+                        .await
+                        .map_err(|e| format!("Send failed: {}", e))?;
+                }
+                Some(SshInput::Resize { cols, rows }) => {
+                    input.window_change(cols as u32, rows as u32, 0, 0)
+                        .await
+                        .map_err(|e| format!("Resize failed: {}", e))?;
+                }
+                Some(SshInput::Disconnect) | None => {
+                    let _ = input.eof().await;
+                    return Ok(false);
+                }
+            }
+        }
+    };
+    // Output reaches the terminal through the handler, but russh also queues it here
+    // and only lets the server send more as it is read. Left unread, a session
+    // freezes for good after about 2 MB of output. It is read alongside sending, not
+    // between sends: a large paste waits for the server, which may be waiting for us.
+    let drain = async {
+        while output.wait().await.is_some() {}
+        std::future::pending::<()>().await
+    };
+    tokio::select! {
+        result = send => result,
+        _ = drain => unreachable!(),
+        _ = close_rx.recv() => Ok(true),
+    }
+}
+
 async fn run_ssh_session(
     app: &AppHandle,
     params: &SshConnectParams,
     input_rx: &mut mpsc::UnboundedReceiver<SshInput>,
     logger: Option<Arc<SessionLogger>>,
 ) -> std::result::Result<bool, String> {
-    use russh::*;
-    use russh_keys::*;
-    use std::sync::Arc;
+    use russh::{client, keys::PublicKeyOrCertificate, ChannelId, ChannelMsg};
 
     let keepalive = params.keepalive_interval
         .filter(|&s| s > 0)
         .map(|s| std::time::Duration::from_secs(s.into()));
 
-    // When allow_legacy_crypto is enabled, include SHA-1 KEX algorithms,
-    // ssh-rsa host keys, and CBC ciphers needed for legacy devices (Cisco
-    // switches etc.). Modern servers negotiate the strongest mutually-supported
-    // algorithm, so adding these is safe when explicitly opted in.
-    let preferred = if params.allow_legacy_crypto {
-        Preferred {
-            kex: Cow::Owned(vec![
-                kex::CURVE25519,
-                kex::CURVE25519_PRE_RFC_8731,
-                kex::DH_G16_SHA512,
-                kex::DH_G14_SHA256,
-                kex::EXTENSION_SUPPORT_AS_CLIENT,
-                kex::EXTENSION_SUPPORT_AS_SERVER,
-                kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
-                kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
-                kex::DH_G14_SHA1,
-                kex::DH_G1_SHA1,
-            ]),
-            key: Cow::Owned(vec![
-                key::ED25519,
-                key::ECDSA_SHA2_NISTP256,
-                key::ECDSA_SHA2_NISTP521,
-                key::RSA_SHA2_256,
-                key::RSA_SHA2_512,
-                key::SSH_RSA,
-            ]),
-            cipher: Cow::Owned(vec![
-                cipher::CHACHA20_POLY1305,
-                cipher::AES_256_GCM,
-                cipher::AES_256_CTR,
-                cipher::AES_192_CTR,
-                cipher::AES_128_CTR,
-                cipher::AES_256_CBC,
-                cipher::AES_192_CBC,
-                cipher::AES_128_CBC,
-            ]),
-            ..Preferred::DEFAULT
-        }
-    } else {
-        Preferred {
-            kex: Cow::Owned(vec![
-                kex::CURVE25519,
-                kex::CURVE25519_PRE_RFC_8731,
-                kex::DH_G16_SHA512,
-                kex::DH_G14_SHA256,
-                kex::EXTENSION_SUPPORT_AS_CLIENT,
-                kex::EXTENSION_SUPPORT_AS_SERVER,
-                kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
-                kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
-            ]),
-            key: Cow::Owned(vec![
-                key::ED25519,
-                key::ECDSA_SHA2_NISTP256,
-                key::ECDSA_SHA2_NISTP521,
-                key::RSA_SHA2_256,
-                key::RSA_SHA2_512,
-            ]),
-            cipher: Cow::Owned(vec![
-                cipher::CHACHA20_POLY1305,
-                cipher::AES_256_GCM,
-                cipher::AES_256_CTR,
-                cipher::AES_192_CTR,
-                cipher::AES_128_CTR,
-            ]),
-            ..Preferred::DEFAULT
-        }
-    };
-
-    let config = Arc::new(client::Config {
-        inactivity_timeout: Some(std::time::Duration::from_secs(3600)),
-        keepalive_interval: keepalive,
-        keepalive_max: 3,
-        preferred,
-        ..<_>::default()
-    });
+    let mut config = client::Config::default();
+    config.inactivity_timeout = Some(std::time::Duration::from_secs(3600));
+    config.keepalive_interval = keepalive;
+    config.keepalive_max = 3;
+    config.preferred = preferred(params.allow_legacy_crypto);
+    let config = Arc::new(config);
 
     let session_id = params.session_id.clone();
     let app_emit = app.clone();
@@ -245,15 +354,18 @@ async fn run_ssh_session(
         logger: Option<Arc<SessionLogger>>,
     }
 
-    #[async_trait::async_trait]
     impl client::Handler for ClientHandler {
         type Error = russh::Error;
 
         async fn check_server_key(
             &mut self,
-            server_public_key: &key::PublicKey,
+            server_public_key: &PublicKeyOrCertificate,
         ) -> std::result::Result<bool, Self::Error> {
-            let fp = server_public_key.fingerprint();
+            // Certificates are never offered, so a server has no reason to send one.
+            let PublicKeyOrCertificate::PublicKey { key, .. } = server_public_key else {
+                return Ok(false);
+            };
+            let fp = crate::commands::known_hosts::fingerprint(key);
             match crate::commands::known_hosts::check_or_store(&self.host, &fp) {
                 Ok(trusted) => Ok(trusted),
                 Err(msg) => {
@@ -378,62 +490,13 @@ async fn run_ssh_session(
                 !pw.is_empty(),
             ));
 
-            // Step 1: try "none" auth. OpenSSH always does this first; some devices
-            // (e.g. switches with no local password configured) accept it outright.
-            let none_result = session
-                .authenticate_none(&params.username)
-                .await
-                .map_err(|e| format!("Auth failed: {}", e))?;
-            if none_result {
-                ssh_log("Auth succeeded via none");
-                true
-            } else {
-                // Step 2: password auth. For Ubuntu+PAM servers that respond with
-                // INFO_REQUEST instead of SUCCESS/FAILURE, russh responds to the
-                // prompt inline using the stored password (see vendor/russh patch).
-                let pw_result = session
-                    .authenticate_password(&params.username, pw.as_str())
-                    .await
-                    .map_err(|e| format!("Auth failed: {}", e))?;
-
-                if pw_result {
-                    true
-                } else {
-                    // Step 3: keyboard-interactive fallback for servers that only
-                    // advertise keyboard-interactive (not password) method.
-                    let mut ki = session
-                        .authenticate_keyboard_interactive_start(&params.username, None)
-                        .await
-                        .map_err(|e| format!("Auth failed: {}", e))?;
-                    loop {
-                        match ki {
-                            client::KeyboardInteractiveAuthResponse::Success => break true,
-                            client::KeyboardInteractiveAuthResponse::Failure => break false,
-                            client::KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
-                                let responses: Vec<String> = prompts
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(i, _)| if i == 0 { pw.to_string() } else { String::new() })
-                                    .collect();
-                                ki = session
-                                    .authenticate_keyboard_interactive_respond(responses)
-                                    .await
-                                    .map_err(|e| format!("Auth failed: {}", e))?;
-                            }
-                        }
-                    }
-                }
-            }
+            password_login(&mut session, &params.username, pw).await?
         }
         AuthType::PublicKey => {
             let key_path = params.private_key_path.as_deref()
                 .ok_or("No private key path provided")?;
             let passphrase = params.private_key_passphrase.as_deref();
-            let key_pair = load_secret_key(key_path, passphrase)
-                .map_err(|e| format!("Key load failed: {}", e))?;
-            session.authenticate_publickey(&params.username, Arc::new(key_pair))
-                .await
-                .map_err(|e| format!("Key auth failed: {}", e))?
+            key_login(&mut session, &params.username, key_path, passphrase).await?
         }
         AuthType::Agent => {
             return Err("SSH agent auth not yet implemented".into());
@@ -512,32 +575,7 @@ async fn run_ssh_session(
         }
     }
 
-    // Process input from frontend, return on server EOF or explicit disconnect
-    loop {
-        tokio::select! {
-            msg = input_rx.recv() => {
-                match msg {
-                    Some(SshInput::Data(data)) => {
-                        channel.data(data.as_bytes())
-                            .await
-                            .map_err(|e| format!("Send failed: {}", e))?;
-                    }
-                    Some(SshInput::Resize { cols, rows }) => {
-                        channel.window_change(cols as u32, rows as u32, 0, 0)
-                            .await
-                            .map_err(|e| format!("Resize failed: {}", e))?;
-                    }
-                    Some(SshInput::Disconnect) | None => {
-                        let _ = channel.eof().await;
-                        return Ok(false);
-                    }
-                }
-            }
-            _ = close_rx.recv() => {
-                return Ok(true);
-            }
-        }
-    }
+    pump(channel, input_rx, &mut close_rx).await
 }
 
 #[tauri::command]
@@ -569,4 +607,281 @@ pub async fn ssh_disconnect(session_id: String) -> std::result::Result<(), Strin
 
 fn ssh_log(msg: &str) {
     log::info!("[ssh] {msg}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use russh::keys::{Algorithm, EcdsaCurve, PrivateKey, PublicKeyOrCertificate};
+    use russh::server::{self, Auth, Msg, Response, Session};
+    use russh::{client, cipher, kex, mac, Channel, ChannelId, ChannelMsg, MethodSet, Preferred};
+    use std::time::Duration;
+
+    const PASSWORD: &str = "correct horse";
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Login {
+        /// Takes the password, but lists no methods when refusing "none" (Cisco IOS).
+        NoMethodsListed,
+        /// Answers a password request with a prompt (Ubuntu with PAM).
+        PromptsForPassword,
+        /// Offers only keyboard-interactive.
+        KeyboardInteractive,
+        PublicKey,
+        /// Takes the password, then sends all input back, reading no more until it has.
+        Echo,
+    }
+
+    struct Server(Login);
+
+    fn refuse(methods: Option<MethodSet>) -> Auth {
+        Auth::Reject { proceed_with_methods: methods, partial_success: false }
+    }
+
+    fn prompt() -> Auth {
+        Auth::Partial {
+            name: "".into(),
+            instructions: "".into(),
+            prompts: vec![("Password: ".into(), false)].into(),
+        }
+    }
+
+    impl server::Handler for Server {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _: &str) -> Result<Auth, Self::Error> {
+            Ok(refuse((self.0 == Login::NoMethodsListed).then(MethodSet::empty)))
+        }
+
+        async fn auth_password(&mut self, _: &str, password: &str) -> Result<Auth, Self::Error> {
+            Ok(match self.0 {
+                Login::NoMethodsListed | Login::Echo if password == PASSWORD => Auth::Accept,
+                Login::PromptsForPassword => prompt(),
+                _ => refuse(None),
+            })
+        }
+
+        async fn auth_keyboard_interactive<'a>(
+            &'a mut self,
+            _: &str,
+            _: &str,
+            response: Option<Response<'a>>,
+        ) -> Result<Auth, Self::Error> {
+            Ok(match response {
+                None => prompt(),
+                Some(mut answers) => {
+                    if answers.next().as_deref() == Some(PASSWORD.as_bytes()) {
+                        Auth::Accept
+                    } else {
+                        refuse(None)
+                    }
+                }
+            })
+        }
+
+        async fn auth_publickey(
+            &mut self,
+            _: &str,
+            _: server::VerifiedPublicKey<'_>,
+        ) -> Result<Auth, Self::Error> {
+            Ok(if self.0 == Login::PublicKey { Auth::Accept } else { refuse(None) })
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            mut channel: Channel<Msg>,
+            reply: server::ChannelOpenHandle,
+            _: &mut Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            if self.0 == Login::Echo {
+                tokio::spawn(async move {
+                    let mut left = CHUNKS * CHUNK_SIZE;
+                    while left > 0 {
+                        if let Some(ChannelMsg::Data { data }) = channel.wait().await {
+                            left -= data.len();
+                            channel.data(&data[..]).await.unwrap();
+                        }
+                    }
+                    channel.eof().await.unwrap();
+                });
+            }
+            Ok(())
+        }
+
+        /// Unless it echoes, any input makes the server print a lot and then hang up.
+        async fn data(
+            &mut self,
+            channel: ChannelId,
+            _: &[u8],
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            if self.0 == Login::Echo {
+                return Ok(());
+            }
+            let handle = session.handle();
+            tokio::spawn(async move {
+                for _ in 0..CHUNKS {
+                    handle.data(channel, vec![b'x'; CHUNK_SIZE]).await.unwrap();
+                }
+                handle.eof(channel).await.unwrap();
+            });
+            Ok(())
+        }
+    }
+
+    /// Together, more than the receive windows of both sides (2 MB each).
+    const CHUNKS: usize = 500;
+    const CHUNK_SIZE: usize = 16 * 1024;
+
+    struct Client {
+        received: Arc<Mutex<usize>>,
+        close_tx: mpsc::UnboundedSender<()>,
+    }
+
+    impl client::Handler for Client {
+        type Error = russh::Error;
+
+        async fn check_server_key(&mut self, _: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+
+        async fn data(&mut self, _: ChannelId, data: &[u8], _: &mut client::Session) -> Result<(), Self::Error> {
+            *self.received.lock().unwrap() += data.len();
+            Ok(())
+        }
+
+        async fn channel_eof(&mut self, _: ChannelId, _: &mut client::Session) -> Result<(), Self::Error> {
+            let _ = self.close_tx.send(());
+            Ok(())
+        }
+    }
+
+    struct Connection {
+        session: client::Handle<Client>,
+        received: Arc<Mutex<usize>>,
+        close_rx: mpsc::UnboundedReceiver<()>,
+    }
+
+    async fn connect(login: Login, server: Preferred, key: PrivateKey, legacy: bool) -> Result<Connection, russh::Error> {
+        let mut config = server::Config::default();
+        config.keys = vec![key];
+        config.preferred = server;
+        config.auth_rejection_time = Duration::ZERO;
+        // Holds a whole test's traffic: russh doesn't read while it waits to write.
+        let (near, far) = tokio::io::duplex(1 << 24);
+        tokio::spawn(async move {
+            if let Ok(running) = server::run_stream(Arc::new(config), far, Server(login)).await {
+                let _ = running.await;
+            }
+        });
+        let mut config = client::Config::default();
+        config.preferred = preferred(legacy);
+        let received = Arc::new(Mutex::new(0));
+        let (close_tx, close_rx) = mpsc::unbounded_channel();
+        let client = Client { received: received.clone(), close_tx };
+        let session = client::connect_stream(Arc::new(config), near, client).await?;
+        Ok(Connection { session, received, close_rx })
+    }
+
+    fn key(algorithm: Algorithm) -> PrivateKey {
+        PrivateKey::random(&mut rand_core(), algorithm).unwrap()
+    }
+
+    fn rand_core() -> impl russh::keys::ssh_key::rand_core::CryptoRng {
+        russh::keys::key::safe_rng()
+    }
+
+    async fn modern(login: Login) -> Connection {
+        connect(login, Preferred::DEFAULT, key(Algorithm::Ed25519), false).await.unwrap()
+    }
+
+    /// A login that goes wrong tends to hang rather than fail.
+    async fn within<T>(f: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(20), f).await.expect("timed out")
+    }
+
+    #[tokio::test]
+    async fn password_login_handles_each_kind_of_server() {
+        for login in [Login::NoMethodsListed, Login::PromptsForPassword, Login::KeyboardInteractive] {
+            let mut c = modern(login).await;
+            assert_eq!(within(password_login(&mut c.session, "u", PASSWORD)).await, Ok(true));
+            let mut c = modern(login).await;
+            assert_eq!(within(password_login(&mut c.session, "u", "wrong")).await, Ok(false));
+        }
+    }
+
+    #[tokio::test]
+    async fn key_login_works_for_rsa_and_ed25519() {
+        for algorithm in [Algorithm::Ed25519, Algorithm::Rsa { hash: None }] {
+            let path = std::env::temp_dir().join(format!("slimrdm-key-{}", uuid::Uuid::new_v4()));
+            let pem = key(algorithm).to_openssh(russh::keys::ssh_key::LineEnding::LF).unwrap();
+            std::fs::write(&path, pem.as_bytes()).unwrap();
+            let mut c = modern(Login::PublicKey).await;
+            let result = within(key_login(&mut c.session, "u", path.to_str().unwrap(), None)).await;
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(result, Ok(true));
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_devices_connect_only_when_opted_in() {
+        let old = || Preferred {
+            kex: vec![kex::DH_G1_SHA1].into(),
+            key: vec![Algorithm::Rsa { hash: None }].into(),
+            cipher: vec![cipher::AES_128_CBC].into(),
+            mac: vec![mac::HMAC_SHA1].into(),
+            ..Preferred::DEFAULT
+        };
+        let rsa = || key(Algorithm::Rsa { hash: None });
+        assert!(within(connect(Login::PublicKey, old(), rsa(), true)).await.is_ok());
+        assert!(within(connect(Login::PublicKey, old(), rsa(), false)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn sha1_macs_are_still_offered_by_default() {
+        let server = Preferred {
+            cipher: vec![cipher::AES_256_CTR].into(),
+            mac: vec![mac::HMAC_SHA1].into(),
+            ..Preferred::DEFAULT
+        };
+        let ecdsa = key(Algorithm::Ecdsa { curve: EcdsaCurve::NistP256 });
+        assert!(within(connect(Login::PublicKey, server, ecdsa, false)).await.is_ok());
+    }
+
+    /// russh stops extending the server's window while the channel is not being read.
+    #[tokio::test]
+    async fn long_output_does_not_stall_the_session() {
+        let mut c = modern(Login::NoMethodsListed).await;
+        assert_eq!(within(password_login(&mut c.session, "u", PASSWORD)).await, Ok(true));
+        let channel = c.session.channel_open_session().await.unwrap();
+        let (input_tx, mut input_rx) = mpsc::unbounded_channel();
+        input_tx.send(SshInput::Data("go\r".into())).unwrap();
+        let ended = within(pump(channel, &mut input_rx, &mut c.close_rx)).await;
+        assert_eq!(ended, Ok(true));
+        assert_eq!(*c.received.lock().unwrap(), CHUNKS * CHUNK_SIZE);
+    }
+
+    /// The server stops taking input once its echo has filled our receive window.
+    #[tokio::test]
+    async fn a_large_paste_that_is_echoed_does_not_stall_the_session() {
+        let mut c = modern(Login::Echo).await;
+        assert_eq!(within(password_login(&mut c.session, "u", PASSWORD)).await, Ok(true));
+        let channel = c.session.channel_open_session().await.unwrap();
+        let (input_tx, mut input_rx) = mpsc::unbounded_channel();
+        input_tx.send(SshInput::Data("x".repeat(CHUNKS * CHUNK_SIZE))).unwrap();
+        let ended = within(pump(channel, &mut input_rx, &mut c.close_rx)).await;
+        assert_eq!(ended, Ok(true));
+        assert_eq!(*c.received.lock().unwrap(), CHUNKS * CHUNK_SIZE);
+    }
+
+    /// Expected value from `ssh-keygen -lf`, without its `SHA256:` prefix.
+    #[test]
+    fn host_fingerprints_keep_the_stored_format() {
+        let key = russh::keys::PublicKey::from_openssh(TEST_KEY).unwrap();
+        assert_eq!(crate::commands::known_hosts::fingerprint(&key), TEST_FINGERPRINT);
+    }
+
+    const TEST_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOZDRsf8rdjWlcESvYOrm7cn2yo7zzAwUQOhg5KJcrQI";
+    const TEST_FINGERPRINT: &str = "qShgrJbUSWIazRQH4nOp/6g+0Zo93nat02JGPFX7TNY";
 }

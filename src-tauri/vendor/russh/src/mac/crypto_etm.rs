@@ -1,26 +1,24 @@
 use std::marker::PhantomData;
 
 use digest::KeyInit;
-use generic_array::{ArrayLength, GenericArray};
 
-use super::crypto::{CryptoMac, CryptoMacAlgorithm};
+use super::crypto::{CryptoMac};
 use super::{Mac, MacAlgorithm};
 
-pub struct CryptoEtmMacAlgorithm<
-    M: digest::Mac + KeyInit + Send + 'static,
-    KL: ArrayLength<u8> + 'static,
->(pub PhantomData<M>, pub PhantomData<KL>);
+pub struct CryptoEtmMacAlgorithm<M: digest::Mac + KeyInit + Send + 'static, const KL: usize>(
+    pub PhantomData<M>,
+);
 
-impl<M: digest::Mac + KeyInit + Send + 'static, KL: ArrayLength<u8> + 'static> MacAlgorithm
+impl<M: digest::Mac + KeyInit + Send + 'static, const KL: usize> MacAlgorithm
     for CryptoEtmMacAlgorithm<M, KL>
 {
     fn key_len(&self) -> usize {
-        CryptoMacAlgorithm::<M, KL>(self.0, self.1).key_len()
+        KL
     }
 
     fn make_mac(&self, mac_key: &[u8]) -> Box<dyn Mac + Send> {
-        let mut key = GenericArray::<u8, KL>::default();
-        key.clone_from_slice(mac_key);
+        let mut key = [0u8; KL];
+        key.copy_from_slice(mac_key);
         Box::new(CryptoEtmMac::<M, KL>(CryptoMac::<M, KL> {
             key,
             p: PhantomData,
@@ -28,13 +26,11 @@ impl<M: digest::Mac + KeyInit + Send + 'static, KL: ArrayLength<u8> + 'static> M
     }
 }
 
-pub struct CryptoEtmMac<M: digest::Mac + KeyInit + Send + 'static, KL: ArrayLength<u8> + 'static>(
+pub struct CryptoEtmMac<M: digest::Mac + KeyInit + Send + 'static, const KL: usize>(
     CryptoMac<M, KL>,
 );
 
-impl<M: digest::Mac + KeyInit + Send + 'static, KL: ArrayLength<u8> + 'static> Mac
-    for CryptoEtmMac<M, KL>
-{
+impl<M: digest::Mac + KeyInit + Send + 'static, const KL: usize> Mac for CryptoEtmMac<M, KL> {
     fn is_etm(&self) -> bool {
         true
     }

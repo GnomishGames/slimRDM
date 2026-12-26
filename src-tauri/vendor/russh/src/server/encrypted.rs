@@ -12,138 +12,37 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //
+use core::str;
 use std::cell::RefCell;
+use std::time::SystemTime;
 
 use auth::*;
 use byteorder::{BigEndian, ByteOrder};
+use bytes::Bytes;
+use cert::PublicKeyOrCertificate;
 use log::{debug, error, info, trace, warn};
-use negotiation::Select;
+use msg;
+use signature::Verifier;
+use ssh_encoding::{Decode, Decoder, Encode, Reader};
+use ssh_key::{PublicKey, Signature};
 use tokio::time::Instant;
-use {msg, negotiation};
 
-use super::super::*;
 use super::*;
-use crate::keys::encoding::{Encoding, Position, Reader};
-use crate::keys::key;
-use crate::keys::key::Verify;
-use crate::msg::SSH_OPEN_ADMINISTRATIVELY_PROHIBITED;
-use crate::parsing::{ChannelOpenConfirmation, ChannelType, OpenChannelMessage};
+use crate::helpers::{AlgorithmExt, NameList};
+use crate::map_err;
+use crate::parsing::{ChannelOpenConfirmation, ChannelType, OpenChannelMessage, ensure_end};
 
 impl Session {
     /// Returns false iff a request was rejected.
     pub(crate) async fn server_read_encrypted<H: Handler + Send>(
         &mut self,
         handler: &mut H,
-        seqn: &mut Wrapping<u32>,
-        buf: &[u8],
+        pkt: &mut IncomingSshPacket,
     ) -> Result<(), H::Error> {
-        #[allow(clippy::indexing_slicing)] // length checked
-        {
-            trace!(
-                "server_read_encrypted, buf = {:?}",
-                &buf[..buf.len().min(20)]
-            );
-        }
-        // Either this packet is a KEXINIT, in which case we start a key re-exchange.
-
-        #[allow(clippy::unwrap_used)]
-        let enc = self.common.encrypted.as_mut().unwrap();
-        if buf.first() == Some(&msg::KEXINIT) {
-            debug!("Received rekeying request");
-            // If we're not currently rekeying, but `buf` is a rekey request
-            if let Some(Kex::Init(kexinit)) = enc.rekey.take() {
-                enc.rekey = Some(kexinit.server_parse(
-                    self.common.config.as_ref(),
-                    &mut *self.common.cipher.local_to_remote,
-                    buf,
-                    &mut self.common.write_buffer,
-                )?);
-            } else if let Some(exchange) = enc.exchange.take() {
-                let kexinit = KexInit::received_rekey(
-                    exchange,
-                    negotiation::Server::read_kex(
-                        buf,
-                        &self.common.config.as_ref().preferred,
-                        Some(&self.common.config.as_ref().keys),
-                    )?,
-                    &enc.session_id,
-                );
-                enc.rekey = Some(kexinit.server_parse(
-                    self.common.config.as_ref(),
-                    &mut *self.common.cipher.local_to_remote,
-                    buf,
-                    &mut self.common.write_buffer,
-                )?);
-            }
-            if let Some(Kex::Dh(KexDh { ref names, .. })) = enc.rekey {
-                self.common.strict_kex = self.common.strict_kex || names.strict_kex;
-            }
-            self.flush()?;
-            return Ok(());
-        }
-
-        match enc.rekey.take() {
-            Some(Kex::Dh(kexdh)) => {
-                enc.rekey = Some(kexdh.parse(
-                    self.common.config.as_ref(),
-                    &mut *self.common.cipher.local_to_remote,
-                    buf,
-                    &mut self.common.write_buffer,
-                )?);
-                if let Some(Kex::Keys(_)) = enc.rekey {
-                    // just sent NEWKEYS
-                    self.common.maybe_reset_seqn();
-                }
-                self.flush()?;
-                return Ok(());
-            }
-            Some(Kex::Keys(newkeys)) => {
-                if buf.first() != Some(&msg::NEWKEYS) {
-                    return Err(Error::Kex.into());
-                }
-                self.common.write_buffer.bytes = 0;
-                enc.last_rekey = std::time::Instant::now();
-
-                // Ok, NEWKEYS received, now encrypted.
-                enc.flush_all_pending();
-                let mut pending = std::mem::take(&mut self.pending_reads);
-                for p in pending.drain(..) {
-                    self.process_packet(handler, &p).await?;
-                }
-                self.pending_reads = pending;
-                self.pending_len = 0;
-                self.common.newkeys(newkeys);
-                if self.common.strict_kex {
-                    *seqn = Wrapping(0);
-                }
-                self.flush()?;
-                return Ok(());
-            }
-            Some(Kex::Init(k)) => {
-                if let Some(ref algo) = k.algo {
-                    if self.common.strict_kex && !algo.strict_kex {
-                        return Err(strict_kex_violation(msg::KEXINIT, 0).into());
-                    }
-                }
-
-                enc.rekey = Some(Kex::Init(k));
-
-                self.pending_len += buf.len() as u32;
-                if self.pending_len > 2 * self.target_window_size {
-                    return Err(Error::Pending.into());
-                }
-                self.pending_reads.push(CryptoVec::from_slice(buf));
-                return Ok(());
-            }
-            rek => {
-                trace!("rek = {:?}", rek);
-                enc.rekey = rek
-            }
-        }
-        self.process_packet(handler, buf).await
+        self.process_packet(handler, &pkt.buffer).await
     }
 
-    async fn process_packet<H: Handler + Send>(
+    pub(crate) async fn process_packet<H: Handler + Send>(
         &mut self,
         handler: &mut H,
         buf: &[u8],
@@ -161,100 +60,971 @@ impl Session {
             rejection_wait_until
         };
 
-        #[allow(clippy::unwrap_used)]
-        let enc = self.common.encrypted.as_mut().unwrap();
+        if self.common.config.max_auth_attempts > 0
+            // auth request messages
+            && matches!(
+                buf.first(),
+                Some(&(msg::USERAUTH_REQUEST | msg::USERAUTH_INFO_RESPONSE))
+            )
+            // with cap exceeded
+            && matches!(
+                self.common.encrypted.as_ref().map(|e| &e.state),
+                Some(EncryptedState::WaitingAuthRequest(a))
+                    if a.rejection_count >= self.common.config.max_auth_attempts
+            )
+        {
+            self.common.disconnect(
+                Disconnect::NoMoreAuthMethodsAvailable,
+                "Too many authentication attempts",
+                "",
+            )?;
+            return Ok(());
+        }
+
+        let Some(enc) = self.common.encrypted.as_mut() else {
+            return Err(Error::Inconsistent.into());
+        };
+
         // If we've successfully read a packet.
-        match enc.state {
-            EncryptedState::WaitingAuthServiceRequest {
-                ref mut accepted, ..
-            } if buf.first() == Some(&msg::SERVICE_REQUEST) => {
-                let mut r = buf.reader(1);
-                let request = r.read_string().map_err(crate::Error::from)?;
-                debug!("request: {:?}", std::str::from_utf8(request));
-                if request == b"ssh-userauth" {
+        match (&mut enc.state, buf.split_first()) {
+            (
+                EncryptedState::WaitingAuthServiceRequest { accepted, .. },
+                Some((&msg::SERVICE_REQUEST, r)),
+            ) => {
+                let mut r = map_err!(Decoder::new(r))?;
+                let request = map_err!(String::decode(&mut r))?;
+                map_err!(ensure_end(&r))?;
+                debug!("request: {request:?}");
+                if request == "ssh-userauth" {
                     let auth_request = server_accept_service(
-                        self.common.config.as_ref().auth_banner,
-                        self.common.config.as_ref().methods,
+                        self.common.config.as_ref().methods.clone(),
                         &mut enc.write,
-                    );
+                    )?;
                     *accepted = true;
                     enc.state = EncryptedState::WaitingAuthRequest(auth_request);
                 }
                 Ok(())
             }
-            EncryptedState::WaitingAuthRequest(_)
-                if buf.first() == Some(&msg::USERAUTH_REQUEST) =>
-            {
+            (EncryptedState::WaitingAuthRequest(_), Some((&msg::USERAUTH_REQUEST, r))) => {
+                let mut r = map_err!(Decoder::new(r))?;
                 enc.server_read_auth_request(
                     rejection_wait_until,
                     initial_none_rejection_wait_until,
                     handler,
                     buf,
+                    &mut r,
                     &mut self.common.auth_user,
                 )
                 .await?;
                 self.common.auth_attempts += 1;
                 if let EncryptedState::InitCompression = enc.state {
-                    enc.client_compression.init_decompress(&mut enc.decompress);
+                    if enc.client_compression.is_deferred() {
+                        enc.client_compression.init_decompress(&mut enc.decompress);
+                    }
                     handler.auth_succeeded(self).await?;
                 }
                 Ok(())
             }
-            EncryptedState::WaitingAuthRequest(ref mut auth)
-                if buf.first() == Some(&msg::USERAUTH_INFO_RESPONSE) =>
-            {
+            (EncryptedState::WaitingAuthRequest(auth), Some((&msg::USERAUTH_INFO_RESPONSE, r))) => {
+                let mut r = map_err!(Decoder::new(r))?;
                 let resp = read_userauth_info_response(
                     rejection_wait_until,
                     handler,
                     &mut enc.write,
                     auth,
                     &self.common.auth_user,
-                    buf,
+                    &mut r,
                 )
                 .await?;
                 if resp {
                     enc.state = EncryptedState::InitCompression;
-                    enc.client_compression.init_decompress(&mut enc.decompress);
+                    if enc.client_compression.is_deferred() {
+                        enc.client_compression.init_decompress(&mut enc.decompress);
+                    }
                     handler.auth_succeeded(self).await
                 } else {
                     Ok(())
                 }
             }
-            EncryptedState::InitCompression => {
-                enc.server_compression.init_compress(&mut enc.compress);
+            (EncryptedState::InitCompression, Some((msg, r))) => {
+                let mut r = map_err!(Decoder::new(r))?;
+                if enc.server_compression.is_deferred() {
+                    enc.server_compression
+                        .init_compress(self.common.packet_writer.compress());
+                }
                 enc.state = EncryptedState::Authenticated;
-                self.server_read_authenticated(handler, buf).await
+                self.server_read_authenticated(handler, *msg, &mut r).await
             }
-            EncryptedState::Authenticated => self.server_read_authenticated(handler, buf).await,
+            (EncryptedState::Authenticated, Some((msg, r))) => {
+                let mut r = map_err!(Decoder::new(r))?;
+                self.server_read_authenticated(handler, *msg, &mut r).await
+            }
             _ => Ok(()),
         }
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+    use std::num::Wrapping;
+    use std::sync::Arc;
+
+    use bytes::BytesMut;
+
+    use super::*;
+    use crate::compression::{Compression, Decompress};
+    use crate::helpers::sign_with_hash_alg;
+    use crate::kex::{KEXES, NONE as KEX_NONE, SessionKexState};
+    use crate::keys::PrivateKeyWithHashAlg;
+    use crate::tests::raw_no_crypto::{
+        MSG_SERVICE_REQUEST, MSG_USERAUTH_FAILURE, MSG_USERAUTH_REQUEST, RawSession,
+        assert_rejected, capture_panics, channel_request_payload, encode_string, pty_req_payload,
+        raw_auth_request_signal, raw_channel_request_signal, raw_service_request_signal,
+        read_packet, timeout,
+    };
+
+    #[tokio::test]
+    async fn auth_attempts_capped_at_max() {
+        let max = Config::default().max_auth_attempts;
+        let password_request = || {
+            let mut auth = vec![MSG_USERAUTH_REQUEST];
+            encode_string(&mut auth, b"test");
+            encode_string(&mut auth, b"ssh-connection");
+            encode_string(&mut auth, b"password");
+            auth.push(0); // change = false
+            encode_string(&mut auth, b"wrong");
+            auth
+        };
+
+        let mut session = RawSession::connect().await;
+        session.service_request().await.unwrap();
+
+        // Each rejected attempt gets a USERAUTH_FAILURE, up to the configured cap.
+        for _ in 0..max {
+            session.send_packet(&password_request()).await.unwrap();
+            let reply = read_packet(&mut session.stream).await.unwrap();
+            assert_eq!(reply.first(), Some(&MSG_USERAUTH_FAILURE));
+        }
+
+        // The next attempt exceeds the cap: the server must refuse it with a
+        // DISCONNECT instead of answering with yet another failure.
+        session.send_packet(&password_request()).await.unwrap();
+        let reply = read_packet(&mut session.stream).await.unwrap();
+        assert_eq!(
+            reply.first(),
+            Some(&crate::msg::DISCONNECT),
+            "server kept accepting auth attempts past max_auth_attempts",
+        );
+    }
+
+    #[tokio::test]
+    async fn publickey_probes_do_not_burn_auth_attempts() {
+        struct Probe {
+            offers: usize,
+        }
+
+        impl Handler for Probe {
+            type Error = Error;
+
+            async fn auth_publickey_offered(
+                &mut self,
+                _user: &str,
+                _public_key: PublicKeyOffer<'_>,
+            ) -> Result<Auth, Self::Error> {
+                self.offers += 1;
+                Ok(Auth::Accept)
+            }
+        }
+
+        let private = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+        let public = private.public_key().clone();
+
+        let mut session = test_auth_session();
+        let max = session.common.config.max_auth_attempts;
+        let mut handler = Probe { offers: 0 };
+
+        // Probes are answered with PK_OK, not USERAUTH_FAILURE, so even max+1 of
+        // them must not trip the cap; each one must still reach the handler.
+        for _ in 0..=max {
+            let probe = publickey_probe_packet("alice", &public);
+            session.process_packet(&mut handler, &probe).await.unwrap();
+        }
+        assert_eq!(
+            handler.offers,
+            max + 1,
+            "publickey probes counted toward max_auth_attempts",
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_pty_req_truncated_modes_rejected_by_server() {
+        let (result, panicked) = capture_panics(async {
+            timeout(raw_channel_request_signal(|server_channel| {
+                pty_req_payload(server_channel, &[Pty::VINTR as u8, 0, 0, 0])
+            }))
+            .await
+        })
+        .await;
+
+        assert!(!panicked, "truncated pty terminal modes caused a panic");
+        assert_rejected(result, "truncated pty terminal modes crashed or survived");
+    }
+
+    #[tokio::test]
+    async fn malformed_pty_req_rejects_bytes_after_mode_end() {
+        let result = timeout(raw_channel_request_signal(|server_channel| {
+            pty_req_payload(server_channel, &[Pty::TTY_OP_END as u8, 0])
+        }))
+        .await;
+
+        assert_rejected(
+            result,
+            "server accepted trailing bytes inside pty terminal modes",
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_pty_req_trailing_bytes_rejected_by_server() {
+        let result = timeout(raw_channel_request_signal(|server_channel| {
+            let mut payload = pty_req_payload(server_channel, &[Pty::TTY_OP_END as u8]);
+            payload.push(0);
+            payload
+        }))
+        .await;
+
+        assert_rejected(result, "server accepted a pty request with trailing bytes");
+    }
+
+    #[tokio::test]
+    async fn env_request_with_trailing_bytes_rejected_by_server() {
+        let result = timeout(raw_channel_request_signal(|server_channel| {
+            let mut payload = channel_request_payload(server_channel, b"env");
+            encode_string(&mut payload, b"LANG");
+            encode_string(&mut payload, b"C");
+            payload.push(0);
+            payload
+        }))
+        .await;
+
+        assert_rejected(result, "server accepted an env request with trailing bytes");
+    }
+
+    #[tokio::test]
+    async fn exec_request_with_trailing_bytes_rejected_by_server() {
+        let result = timeout(raw_channel_request_signal(|server_channel| {
+            let mut payload = channel_request_payload(server_channel, b"exec");
+            encode_string(&mut payload, b"true");
+            payload.push(0);
+            payload
+        }))
+        .await;
+
+        assert_rejected(
+            result,
+            "server accepted an exec request with trailing bytes",
+        );
+    }
+
+    #[tokio::test]
+    async fn signal_request_with_trailing_bytes_rejected_by_server() {
+        let result = timeout(raw_channel_request_signal(|server_channel| {
+            let mut payload = channel_request_payload(server_channel, b"signal");
+            encode_string(&mut payload, b"TERM");
+            payload.push(0);
+            payload
+        }))
+        .await;
+
+        assert_rejected(
+            result,
+            "server accepted a signal request with trailing bytes",
+        );
+    }
+
+    #[tokio::test]
+    async fn service_request_with_trailing_bytes_rejected_by_server() {
+        let result = timeout(raw_service_request_signal(|payload| {
+            payload.push(MSG_SERVICE_REQUEST);
+            encode_string(payload, b"ssh-userauth");
+            payload.push(0);
+        }))
+        .await;
+
+        assert_rejected(
+            result,
+            "server accepted a service request with trailing bytes",
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_none_with_trailing_bytes_rejected_by_server() {
+        let result = timeout(raw_auth_request_signal(|payload| {
+            payload.push(MSG_USERAUTH_REQUEST);
+            encode_string(payload, b"test");
+            encode_string(payload, b"ssh-connection");
+            encode_string(payload, b"none");
+            payload.push(0);
+        }))
+        .await;
+
+        assert_rejected(
+            result,
+            "server accepted a none auth request with trailing bytes",
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_password_with_trailing_bytes_rejected_by_server() {
+        let result = timeout(raw_auth_request_signal(|payload| {
+            payload.push(MSG_USERAUTH_REQUEST);
+            encode_string(payload, b"test");
+            encode_string(payload, b"ssh-connection");
+            encode_string(payload, b"password");
+            payload.push(0);
+            encode_string(payload, b"secret");
+            payload.push(0);
+        }))
+        .await;
+
+        assert_rejected(
+            result,
+            "server accepted a password auth request with trailing bytes",
+        );
+    }
+
+    #[tokio::test]
+    async fn password_change_request_is_parsed_and_rejected_by_server() {
+        let mut stream = RawSession::connect().await;
+        stream.service_request().await.unwrap();
+
+        let mut payload = Vec::new();
+        payload.push(MSG_USERAUTH_REQUEST);
+        encode_string(&mut payload, b"test");
+        encode_string(&mut payload, b"ssh-connection");
+        encode_string(&mut payload, b"password");
+        payload.push(1);
+        encode_string(&mut payload, b"old-password");
+        encode_string(&mut payload, b"new-password");
+        stream.send_packet(&payload).await.unwrap();
+
+        let failure = read_packet(&mut stream.stream).await.unwrap();
+        assert_eq!(failure.first(), Some(&MSG_USERAUTH_FAILURE));
+        assert!(
+            !stream.events.lock().unwrap().contains(&"auth_password"),
+            "password-change requests should not call normal password auth"
+        );
+        stream.server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn signed_publickey_request_cannot_reuse_pk_ok_for_a_different_key() {
+        struct Probe {
+            pk_ok_key: PublicKey,
+            signed_key: PublicKey,
+            final_auth_reached_for_signed_key: bool,
+        }
+
+        impl Handler for Probe {
+            type Error = Error;
+
+            async fn auth_publickey_offered(
+                &mut self,
+                _user: &str,
+                offer: PublicKeyOffer<'_>,
+            ) -> Result<Auth, Self::Error> {
+                if offer.public_key == &self.pk_ok_key {
+                    return Ok(Auth::Accept);
+                }
+                Ok(Auth::reject())
+            }
+
+            async fn auth_publickey(
+                &mut self,
+                _user: &str,
+                key: VerifiedPublicKey<'_>,
+            ) -> Result<Auth, Self::Error> {
+                if key.public_key == &self.signed_key {
+                    self.final_auth_reached_for_signed_key = true;
+                }
+                Ok(Auth::reject())
+            }
+        }
+
+        let pk_ok_private =
+            PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+        let signed_private =
+            PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+        let pk_ok_key = pk_ok_private.public_key().clone();
+        let signed_key = signed_private.public_key().clone();
+
+        let mut session = test_auth_session();
+        let mut handler = Probe {
+            pk_ok_key: pk_ok_key.clone(),
+            signed_key: signed_key.clone(),
+            final_auth_reached_for_signed_key: false,
+        };
+
+        let probe = publickey_probe_packet("alice", &pk_ok_key);
+        let mut probe = BytesMut::from(probe.as_slice());
+        session
+            .process_packet(&mut handler, &mut probe)
+            .await
+            .unwrap();
+
+        let signed = publickey_signed_packet("alice", Arc::new(signed_private), &signed_key);
+        let mut signed = BytesMut::from(signed.as_slice());
+        session
+            .process_packet(&mut handler, &mut signed)
+            .await
+            .unwrap();
+
+        assert!(
+            !handler.final_auth_reached_for_signed_key,
+            "signed publickey request reused PK_OK state from a different public key"
+        );
+    }
+
+    #[cfg(feature = "key-rsa")]
+    #[tokio::test]
+    async fn signature_algorithm_must_match_requested_algorithm() {
+        #[derive(Default)]
+        struct AcceptAnyKey {
+            authenticated: bool,
+        }
+
+        impl Handler for AcceptAnyKey {
+            type Error = Error;
+
+            async fn auth_publickey_offered(
+                &mut self,
+                _user: &str,
+                _public_key: PublicKeyOffer<'_>,
+            ) -> Result<Auth, Self::Error> {
+                Ok(Auth::Accept)
+            }
+
+            async fn auth_publickey(
+                &mut self,
+                _user: &str,
+                _public_key: VerifiedPublicKey<'_>,
+            ) -> Result<Auth, Self::Error> {
+                self.authenticated = true;
+                Ok(Auth::Accept)
+            }
+        }
+
+        let rsa = ssh_key::private::RsaKeypair::random(&mut rand::rng(), 2048).unwrap();
+        let private = Arc::new(PrivateKey::from(rsa));
+
+        // Announces rsa-sha2-512, but the signature blob is ssh-rsa (SHA-1).
+        let mut session = test_auth_session();
+        let mut handler = AcceptAnyKey::default();
+        let packet = publickey_signed_packet_as("alice", private.clone(), "rsa-sha2-512", None);
+        session.process_packet(&mut handler, &packet).await.unwrap();
+        assert!(
+            !handler.authenticated,
+            "an ssh-rsa (SHA-1) signature was accepted for a request announcing rsa-sha2-512"
+        );
+
+        // Same announcement, matching signature: still accepted.
+        let mut session = test_auth_session();
+        let mut handler = AcceptAnyKey::default();
+        let packet = publickey_signed_packet_as(
+            "alice",
+            private,
+            "rsa-sha2-512",
+            Some(ssh_key::HashAlg::Sha512),
+        );
+        session.process_packet(&mut handler, &packet).await.unwrap();
+        assert!(handler.authenticated);
+    }
+
+    #[cfg(feature = "key-rsa")]
+    #[tokio::test]
+    async fn publickey_algorithm_is_passed_to_handler() {
+        use ssh_key::{Algorithm, HashAlg};
+
+        #[derive(Default)]
+        struct Recorder {
+            calls: Vec<(&'static str, Algorithm)>,
+        }
+
+        impl Handler for Recorder {
+            type Error = Error;
+
+            async fn auth_publickey_offered(
+                &mut self,
+                _user: &str,
+                offer: PublicKeyOffer<'_>,
+            ) -> Result<Auth, Self::Error> {
+                self.calls.push(("offered", offer.algorithm.clone()));
+                Ok(Auth::Accept)
+            }
+
+            async fn auth_publickey(
+                &mut self,
+                _user: &str,
+                key: VerifiedPublicKey<'_>,
+            ) -> Result<Auth, Self::Error> {
+                self.calls.push(("verified", key.algorithm.clone()));
+                Ok(Auth::Accept)
+            }
+        }
+
+        let rsa = ssh_key::private::RsaKeypair::random(&mut rand::rng(), 2048).unwrap();
+        let private = Arc::new(PrivateKey::from(rsa));
+        let public = private.public_key().clone();
+        let ssh_rsa = Algorithm::Rsa { hash: None };
+        let rsa_sha2_256 = Algorithm::Rsa {
+            hash: Some(HashAlg::Sha256),
+        };
+
+        // Same key, signed as ssh-rsa (SHA-1).
+        let mut session = test_auth_session();
+        let mut handler = Recorder::default();
+        let packet = publickey_signed_packet_as("alice", private.clone(), "ssh-rsa", None);
+        session.process_packet(&mut handler, &packet).await.unwrap();
+        assert_eq!(
+            handler.calls,
+            vec![("offered", ssh_rsa.clone()), ("verified", ssh_rsa)]
+        );
+
+        // Same key, signed as rsa-sha2-256.
+        let mut session = test_auth_session();
+        let mut handler = Recorder::default();
+        let packet = publickey_signed_packet_as(
+            "alice",
+            private,
+            "rsa-sha2-256",
+            Some(HashAlg::Sha256),
+        );
+        session.process_packet(&mut handler, &packet).await.unwrap();
+        assert_eq!(
+            handler.calls,
+            vec![
+                ("offered", rsa_sha2_256.clone()),
+                ("verified", rsa_sha2_256.clone()),
+            ]
+        );
+
+        // Query without a signature.
+        let mut session = test_auth_session();
+        let mut handler = Recorder::default();
+        let packet = publickey_probe_packet_as("alice", &public, "rsa-sha2-256");
+        session.process_packet(&mut handler, &packet).await.unwrap();
+        assert_eq!(handler.calls, vec![("offered", rsa_sha2_256)]);
+    }
+
+    #[cfg(feature = "key-rsa")]
+    #[tokio::test]
+    async fn handler_can_refuse_ssh_rsa_and_accept_rsa_sha2() {
+        use ssh_key::{Algorithm, HashAlg};
+
+        /// Accepts any key, except when it is used with SHA-1.
+        #[derive(Default)]
+        struct NoSha1 {
+            authenticated: bool,
+        }
+
+        impl Handler for NoSha1 {
+            type Error = Error;
+
+            async fn auth_publickey_offered(
+                &mut self,
+                _user: &str,
+                offer: PublicKeyOffer<'_>,
+            ) -> Result<Auth, Self::Error> {
+                if *offer.algorithm == (Algorithm::Rsa { hash: None }) {
+                    return Ok(Auth::reject());
+                }
+                Ok(Auth::Accept)
+            }
+
+            async fn auth_publickey(
+                &mut self,
+                _user: &str,
+                _key: VerifiedPublicKey<'_>,
+            ) -> Result<Auth, Self::Error> {
+                self.authenticated = true;
+                Ok(Auth::Accept)
+            }
+        }
+
+        let rsa = ssh_key::private::RsaKeypair::random(&mut rand::rng(), 2048).unwrap();
+        let private = Arc::new(PrivateKey::from(rsa));
+
+        let mut session = test_auth_session();
+        let mut handler = NoSha1::default();
+        let packet = publickey_signed_packet_as("alice", private.clone(), "ssh-rsa", None);
+        session.process_packet(&mut handler, &packet).await.unwrap();
+        assert!(!handler.authenticated, "ssh-rsa was accepted");
+
+        let mut session = test_auth_session();
+        let mut handler = NoSha1::default();
+        let packet = publickey_signed_packet_as(
+            "alice",
+            private,
+            "rsa-sha2-256",
+            Some(HashAlg::Sha256),
+        );
+        session.process_packet(&mut handler, &packet).await.unwrap();
+        assert!(handler.authenticated, "rsa-sha2-256 was refused");
+    }
+
+    #[tokio::test]
+    async fn channel_request_for_unconfirmed_server_open_does_not_call_handler() {
+        let mut session = test_authenticated_session();
+        let channel = insert_unconfirmed_server_open(&mut session);
+        let mut handler = ChannelCallbackProbe::default();
+
+        let mut packet = channel_request_payload(channel.0, b"exec");
+        encode_string(&mut packet, b"protected");
+        session.process_packet(&mut handler, &packet).await.unwrap();
+
+        assert!(
+            !handler.exec_called,
+            "exec_request was called before server-open channel confirmation"
+        );
+    }
+
+    #[tokio::test]
+    async fn window_adjust_for_unconfirmed_server_open_does_not_call_handler() {
+        let mut session = test_authenticated_session();
+        let channel = insert_unconfirmed_server_open(&mut session);
+        let mut handler = ChannelCallbackProbe::default();
+
+        let mut packet = Vec::new();
+        packet.push(msg::CHANNEL_WINDOW_ADJUST);
+        channel.encode(&mut packet).unwrap();
+        123u32.encode(&mut packet).unwrap();
+        session.process_packet(&mut handler, &packet).await.unwrap();
+
+        assert!(
+            !handler.window_adjusted_called,
+            "window_adjusted was called before server-open channel confirmation"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_replies_for_established_channel_are_rejected() {
+        let mut session = test_authenticated_session();
+        let channel = insert_unconfirmed_server_open(&mut session);
+        let mut handler = ChannelCallbackProbe::default();
+
+        let mut confirmation = vec![msg::CHANNEL_OPEN_CONFIRMATION];
+        for x in [channel.0, 100, 1 << 20, 32768] {
+            x.encode(&mut confirmation).unwrap();
+        }
+        session
+            .process_packet(&mut handler, &confirmation)
+            .await
+            .unwrap();
+        assert!(session.common.is_established_channel(channel));
+
+        assert!(
+            session
+                .process_packet(&mut handler, &confirmation)
+                .await
+                .is_err(),
+            "second CHANNEL_OPEN_CONFIRMATION was accepted"
+        );
+
+        let mut failure = vec![msg::CHANNEL_OPEN_FAILURE];
+        channel.encode(&mut failure).unwrap();
+        2u32.encode(&mut failure).unwrap();
+        "".encode(&mut failure).unwrap();
+        "".encode(&mut failure).unwrap();
+        session.process_packet(&mut handler, &failure).await.unwrap();
+        assert!(
+            session.common.is_established_channel(channel),
+            "CHANNEL_OPEN_FAILURE removed an established channel"
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_close_with_queued_output_ends_channel() {
+        let mut session = test_authenticated_session();
+        let channel = insert_unconfirmed_server_open(&mut session);
+        let mut handler = ChannelCallbackProbe::default();
+
+        // Peer window of 0, so anything we write stays queued.
+        let mut confirmation = vec![msg::CHANNEL_OPEN_CONFIRMATION];
+        for x in [channel.0, 100, 0, 32768] {
+            x.encode(&mut confirmation).unwrap();
+        }
+        session
+            .process_packet(&mut handler, &confirmation)
+            .await
+            .unwrap();
+        session.data(channel, Bytes::from_static(b"queued")).unwrap();
+        assert!(session.common.has_any_pending_data());
+
+        let mut close = vec![msg::CHANNEL_CLOSE];
+        channel.encode(&mut close).unwrap();
+        session.process_packet(&mut handler, &close).await.unwrap();
+        assert!(
+            !session.common.is_established_channel(channel),
+            "peer-closed channel with queued output is still established"
+        );
+        assert!(!session.common.has_any_pending_data());
+
+        let mut exec = vec![msg::CHANNEL_REQUEST];
+        channel.encode(&mut exec).unwrap();
+        "exec".encode(&mut exec).unwrap();
+        exec.push(0);
+        "true".encode(&mut exec).unwrap();
+        session.process_packet(&mut handler, &exec).await.unwrap();
+        assert!(!handler.exec_called, "exec_request fired after channel_close");
+    }
+
+    #[derive(Default)]
+    struct ChannelCallbackProbe {
+        exec_called: bool,
+        window_adjusted_called: bool,
+    }
+
+    impl Handler for ChannelCallbackProbe {
+        type Error = Error;
+
+        async fn exec_request(
+            &mut self,
+            _channel: ChannelId,
+            _data: &[u8],
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.exec_called = true;
+            Ok(())
+        }
+
+        async fn window_adjusted(
+            &mut self,
+            _channel: ChannelId,
+            _new_size: u32,
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.window_adjusted_called = true;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn rekey_pending_cap_admits_every_receive_window_being_filled() {
+        let mut session = test_authenticated_session();
+        let mut handler = ChannelCallbackProbe::default();
+        let window = session.common.config.window_size;
+        let enc = session.common.encrypted.as_mut().unwrap();
+        let channels: Vec<_> = (0..4)
+            .map(|_| {
+                let id = enc.new_channel(window, 32768);
+                enc.channels.get_mut(&id).unwrap().confirmed = true;
+                id
+            })
+            .collect();
+        let key = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+        Arc::get_mut(&mut session.common.config)
+            .unwrap()
+            .keys
+            .push(key);
+        session.begin_rekey().unwrap();
+
+        let data_packet = |id: ChannelId, len: usize| {
+            let mut buffer = vec![msg::CHANNEL_DATA];
+            id.encode(&mut buffer).unwrap();
+            encode_string(&mut buffer, &vec![0; len]);
+            IncomingSshPacket {
+                buffer,
+                seqn: Wrapping(1),
+            }
+        };
+
+        // The peer has not seen our KEXINIT and spends all four windows
+        for &id in &channels {
+            for _ in 0..window / 1024 {
+                super::super::reply(&mut session, &mut handler, &mut data_packet(id, 1024))
+                    .await
+                    .unwrap();
+            }
+        }
+
+        // More than twice the granted windows is refused
+        let mut flood = data_packet(channels[0], 4 * window as usize + 1);
+        assert!(matches!(
+            super::super::reply(&mut session, &mut handler, &mut flood).await,
+            Err(Error::Pending)
+        ));
+    }
+
+    fn test_authenticated_session() -> Session {
+        let mut session = test_auth_session();
+        if let Some(enc) = session.common.encrypted.as_mut() {
+            enc.state = EncryptedState::Authenticated;
+        }
+        session
+    }
+
+    fn insert_unconfirmed_server_open(session: &mut Session) -> ChannelId {
+        let channel = session
+            .common
+            .encrypted
+            .as_mut()
+            .expect("test session has encrypted state")
+            .new_channel(
+                session.common.config.window_size,
+                session.common.config.maximum_packet_size,
+            );
+        let (sender, _receiver) = crate::channels::queue(1);
+        session
+            .channels
+            .insert(channel, crate::channels::ChannelRef::new(sender));
+        channel
+    }
+
+    fn publickey_probe_packet(user: &str, public_key: &PublicKey) -> Vec<u8> {
+        publickey_probe_packet_as(user, public_key, public_key.algorithm().as_str())
+    }
+
+    /// A publickey query without a signature, announcing `announced`.
+    fn publickey_probe_packet_as(user: &str, public_key: &PublicKey, announced: &str) -> Vec<u8> {
+        let mut packet = Vec::new();
+        packet.push(msg::USERAUTH_REQUEST);
+        user.encode(&mut packet).unwrap();
+        "ssh-connection".encode(&mut packet).unwrap();
+        "publickey".encode(&mut packet).unwrap();
+        0u8.encode(&mut packet).unwrap();
+        announced.encode(&mut packet).unwrap();
+        public_key.to_bytes().unwrap().encode(&mut packet).unwrap();
+        packet
+    }
+
+    fn publickey_signed_packet(
+        user: &str,
+        private_key: Arc<PrivateKey>,
+        public_key: &PublicKey,
+    ) -> Vec<u8> {
+        publickey_signed_packet_as(user, private_key, public_key.algorithm().as_str(), None)
+    }
+
+    /// A signed publickey request announcing `announced` as its algorithm,
+    /// signed with `hash` (`None` = the key's plain algorithm, `ssh-rsa` for RSA).
+    fn publickey_signed_packet_as(
+        user: &str,
+        private_key: Arc<PrivateKey>,
+        announced: &str,
+        hash: Option<ssh_key::HashAlg>,
+    ) -> Vec<u8> {
+        let mut packet = Vec::new();
+        packet.push(msg::USERAUTH_REQUEST);
+        user.encode(&mut packet).unwrap();
+        "ssh-connection".encode(&mut packet).unwrap();
+        "publickey".encode(&mut packet).unwrap();
+        1u8.encode(&mut packet).unwrap();
+        announced.encode(&mut packet).unwrap();
+        private_key
+            .public_key()
+            .to_bytes()
+            .unwrap()
+            .encode(&mut packet)
+            .unwrap();
+
+        let mut signed = Vec::new();
+        CryptoVec::new().as_ref().encode(&mut signed).unwrap();
+        signed.extend_from_slice(&packet);
+        let signature =
+            sign_with_hash_alg(&PrivateKeyWithHashAlg::new(private_key, hash), &signed).unwrap();
+        signature.encode(&mut packet).unwrap();
+        packet
+    }
+
+    fn test_auth_session() -> Session {
+        let mut config = Config::default();
+        config.preferred = Preferred {
+            host_key_certificates: Cow::Borrowed(&[]),
+            kex: Cow::Owned(vec![KEX_NONE]),
+            key: Cow::Owned(vec![ssh_key::Algorithm::Ed25519]),
+            cipher: Cow::Owned(vec![cipher::NONE]),
+            mac: Cow::Owned(vec![mac::NONE]),
+            compression: Cow::Owned(vec![compression::NONE]),
+        };
+        let config = Arc::new(config);
+        let (priority_sender, priority_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (reads, reads_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let handle = Handle {
+            reads,
+            priority_sender,
+            sender,
+            channel_buffer_size: config.channel_buffer_size,
+        };
+
+        Session {
+            target_window_size: config.window_size,
+            common: CommonSession {
+                packet_writer: PacketWriter::clear(),
+                auth_user: String::new(),
+                auth_method: None,
+                auth_attempts: 0,
+                remote_to_local: Box::new(clear::Key),
+                encrypted: Some(test_auth_encrypted()),
+                config,
+                wants_reply: false,
+                disconnected: false,
+                buffer: Vec::new(),
+                strict_kex: false,
+                alive_timeouts: 0,
+                received_data: false,
+                remote_sshid: Vec::new(),
+            },
+            priority_receiver,
+            receiver,
+            sender: handle,
+            pending_reads: Vec::new(),
+            pending_len: 0,
+            pending_limit: 0,
+            reads_receiver,
+            pending_channel_opens: 0,
+            channels: std::collections::HashMap::new(),
+            open_global_requests: std::collections::VecDeque::new(),
+            kex: SessionKexState::Idle,
+        }
+    }
+
+    fn test_auth_encrypted() -> Encrypted {
+        Encrypted {
+            state: EncryptedState::WaitingAuthRequest(AuthRequest::server(
+                MethodSet::server_supported(),
+            )),
+            exchange: Some(Exchange::default()),
+            kex: KEXES.get(&KEX_NONE).expect("none kex").make(),
+            key: 0,
+            client_mac: mac::NONE,
+            server_mac: mac::NONE,
+            session_id: CryptoVec::new(),
+            channels: std::collections::HashMap::new(),
+            last_channel_id: Wrapping(0),
+            write: Vec::new(),
+            write_cursor: 0,
+            last_rekey: russh_util::time::Instant::now(),
+            server_compression: Compression::None,
+            client_compression: Compression::None,
+            decompress: Decompress::None,
+            rekey_wanted: false,
+            received_extensions: Vec::new(),
+            extension_info_awaiters: std::collections::HashMap::new(),
+        }
+    }
+}
+
 fn server_accept_service(
-    banner: Option<&str>,
     methods: MethodSet,
-    buffer: &mut CryptoVec,
-) -> AuthRequest {
+    buffer: &mut Vec<u8>,
+) -> Result<AuthRequest, crate::Error> {
     push_packet!(buffer, {
         buffer.push(msg::SERVICE_ACCEPT);
-        buffer.extend_ssh_string(b"ssh-userauth");
+        "ssh-userauth".encode(buffer)?;
     });
 
-    if let Some(banner) = banner {
-        push_packet!(buffer, {
-            buffer.push(msg::USERAUTH_BANNER);
-            buffer.extend_ssh_string(banner.as_bytes());
-            buffer.extend_ssh_string(b"");
-        })
-    }
-
-    AuthRequest {
-        methods,
-        partial_success: false, // not used immediately anway.
-        current: None,
-        rejection_count: 0,
-    }
+    Ok(AuthRequest::server(methods))
 }
 
 impl Encrypted {
@@ -264,24 +1034,46 @@ impl Encrypted {
         mut until: Instant,
         initial_auth_until: Instant,
         handler: &mut H,
-        buf: &[u8],
+        original_packet: &[u8],
+        r: &mut Decoder<&[u8]>,
         auth_user: &mut String,
     ) -> Result<(), H::Error> {
         // https://tools.ietf.org/html/rfc4252#section-5
-        let mut r = buf.reader(1);
-        let user = r.read_string().map_err(crate::Error::from)?;
-        let user = std::str::from_utf8(user).map_err(crate::Error::from)?;
-        let service_name = r.read_string().map_err(crate::Error::from)?;
-        let method = r.read_string().map_err(crate::Error::from)?;
-        debug!(
-            "name: {:?} {:?} {:?}",
-            user,
-            std::str::from_utf8(service_name),
-            std::str::from_utf8(method)
-        );
+        let user = map_err!(String::decode(r))?;
+        let service_name = map_err!(String::decode(r))?;
+        let method = map_err!(String::decode(r))?;
+        debug!("name: {user:?} {service_name:?} {method:?}",);
 
-        if service_name == b"ssh-connection" {
-            if method == b"password" {
+        // OpenSSH's sshd sends the banner on the first auth request. Some
+        // clients ignore a banner sent earlier
+        #[allow(clippy::collapsible_if)]
+        if let EncryptedState::WaitingAuthRequest(ref mut a) = self.state {
+            if !std::mem::replace(&mut a.banner_sent, true) {
+                if let Some(banner) = handler.authentication_banner().await? {
+                    push_packet!(self.write, {
+                        self.write.push(msg::USERAUTH_BANNER);
+                        map_err!(banner.encode(&mut self.write))?;
+                        map_err!("".encode(&mut self.write))?;
+                    });
+                }
+            }
+        }
+
+        if service_name == "ssh-connection" {
+            {
+                let auth_request = if let EncryptedState::WaitingAuthRequest(ref mut a) = self.state
+                {
+                    a
+                } else {
+                    unreachable!()
+                };
+                if auth_request.bind_or_reset_principal(&user, &service_name) {
+                    auth_user.clear();
+                }
+                auth_request.partial_success = false;
+            }
+
+            if method == "password" {
                 let auth_request = if let EncryptedState::WaitingAuthRequest(ref mut a) = self.state
                 {
                     a
@@ -289,32 +1081,55 @@ impl Encrypted {
                     unreachable!()
                 };
                 auth_user.clear();
-                auth_user.push_str(user);
-                r.read_byte().map_err(crate::Error::from)?;
-                let password = r.read_string().map_err(crate::Error::from)?;
-                let password = std::str::from_utf8(password).map_err(crate::Error::from)?;
-                let auth = handler.auth_password(user, password).await?;
+                auth_user.push_str(&user);
+                let change = map_err!(u8::decode(r))? != 0;
+                let password = map_err!(String::decode(r))?;
+                if change {
+                    let _new_password = map_err!(String::decode(r))?;
+                }
+                map_err!(ensure_end(r))?;
+                let auth = if change {
+                    Auth::Reject {
+                        proceed_with_methods: None,
+                        partial_success: false,
+                    }
+                } else {
+                    handler.auth_password(&user, &password).await?
+                };
                 if let Auth::Accept = auth {
                     server_auth_request_success(&mut self.write);
                     self.state = EncryptedState::InitCompression;
                 } else {
                     auth_user.clear();
                     if let Auth::Reject {
-                        proceed_with_methods: Some(proceed_with_methods),
+                        proceed_with_methods,
+                        partial_success,
                     } = auth
                     {
-                        auth_request.methods = proceed_with_methods;
+                        auth_request.partial_success = partial_success;
+                        match proceed_with_methods {
+                            Some(methods) => auth_request.methods = methods,
+                            None => {
+                                auth_request.methods.remove(MethodKind::Password);
+                            }
+                        }
                     } else {
-                        auth_request.methods -= MethodSet::PASSWORD;
+                        auth_request.methods.remove(MethodKind::Password);
                     }
-                    auth_request.partial_success = false;
-                    reject_auth_request(until, &mut self.write, auth_request).await;
+                    reject_auth_request(until, &mut self.write, auth_request).await?;
                 }
                 Ok(())
-            } else if method == b"publickey" {
-                self.server_read_auth_request_pk(until, handler, buf, auth_user, user, r)
-                    .await
-            } else if method == b"none" {
+            } else if method == "publickey" {
+                self.server_read_auth_request_pk(
+                    until,
+                    handler,
+                    original_packet,
+                    auth_user,
+                    &user,
+                    r,
+                )
+                .await
+            } else if method == "none" {
                 let auth_request = if let EncryptedState::WaitingAuthRequest(ref mut a) = self.state
                 {
                     a
@@ -322,29 +1137,34 @@ impl Encrypted {
                     unreachable!()
                 };
 
-                if method == b"none" {
-                    until = initial_auth_until
-                }
+                until = initial_auth_until;
+                map_err!(ensure_end(r))?;
 
-                let auth = handler.auth_none(user).await?;
+                let auth = handler.auth_none(&user).await?;
                 if let Auth::Accept = auth {
                     server_auth_request_success(&mut self.write);
                     self.state = EncryptedState::InitCompression;
                 } else {
                     auth_user.clear();
                     if let Auth::Reject {
-                        proceed_with_methods: Some(proceed_with_methods),
+                        proceed_with_methods,
+                        partial_success,
                     } = auth
                     {
-                        auth_request.methods = proceed_with_methods;
+                        auth_request.partial_success = partial_success;
+                        match proceed_with_methods {
+                            Some(methods) => auth_request.methods = methods,
+                            None => {
+                                auth_request.methods.remove(MethodKind::None);
+                            }
+                        }
                     } else {
-                        auth_request.methods -= MethodSet::NONE;
+                        auth_request.methods.remove(MethodKind::None);
                     }
-                    auth_request.partial_success = false;
-                    reject_auth_request(until, &mut self.write, auth_request).await;
+                    reject_auth_request(until, &mut self.write, auth_request).await?;
                 }
                 Ok(())
-            } else if method == b"keyboard-interactive" {
+            } else if method == "keyboard-interactive" {
                 let auth_request = if let EncryptedState::WaitingAuthRequest(ref mut a) = self.state
                 {
                     a
@@ -352,16 +1172,16 @@ impl Encrypted {
                     unreachable!()
                 };
                 auth_user.clear();
-                auth_user.push_str(user);
-                let _ = r.read_string().map_err(crate::Error::from)?; // language_tag, deprecated.
-                let submethods = std::str::from_utf8(r.read_string().map_err(crate::Error::from)?)
-                    .map_err(crate::Error::from)?;
-                debug!("{:?}", submethods);
+                auth_user.push_str(&user);
+                let _ = map_err!(String::decode(r))?; // language_tag, deprecated.
+                let submethods = map_err!(String::decode(r))?;
+                map_err!(ensure_end(r))?;
+                debug!("{submethods:?}");
                 auth_request.current = Some(CurrentRequest::KeyboardInteractive {
                     submethods: submethods.to_string(),
                 });
                 let auth = handler
-                    .auth_keyboard_interactive(user, submethods, None)
+                    .auth_keyboard_interactive(&user, &submethods, None)
                     .await?;
                 if reply_userauth_info_response(until, auth_request, &mut self.write, auth).await? {
                     self.state = EncryptedState::InitCompression
@@ -375,7 +1195,7 @@ impl Encrypted {
                 } else {
                     unreachable!()
                 };
-                reject_auth_request(until, &mut self.write, auth_request).await;
+                reject_auth_request(until, &mut self.write, auth_request).await?;
                 Ok(())
             }
         } else {
@@ -386,7 +1206,7 @@ impl Encrypted {
 }
 
 thread_local! {
-    static SIGNATURE_BUFFER: RefCell<CryptoVec> = RefCell::new(CryptoVec::new());
+    static SIGNATURE_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 impl Encrypted {
@@ -394,108 +1214,212 @@ impl Encrypted {
         &mut self,
         until: Instant,
         handler: &mut H,
-        buf: &[u8],
+        original_packet: &[u8],
         auth_user: &mut String,
         user: &str,
-        mut r: Position<'_>,
+        r: &mut Decoder<&[u8]>,
     ) -> Result<(), H::Error> {
         let auth_request = if let EncryptedState::WaitingAuthRequest(ref mut a) = self.state {
             a
         } else {
             unreachable!()
         };
-        let is_real = r.read_byte().map_err(crate::Error::from)?;
-        let pubkey_algo = r.read_string().map_err(crate::Error::from)?;
-        let pubkey_key = r.read_string().map_err(crate::Error::from)?;
-        debug!("algo: {:?}, key: {:?}", pubkey_algo, pubkey_key);
-        match key::PublicKey::parse(pubkey_algo, pubkey_key) {
-            Ok(mut pubkey) => {
-                debug!("is_real = {:?}", is_real);
+
+        let is_real = map_err!(u8::decode(r))?;
+
+        let pubkey_algo = map_err!(String::decode(r))?;
+        let pubkey_key = map_err!(Bytes::decode(r))?;
+        let key_or_cert = PublicKeyOrCertificate::decode(&pubkey_algo, &pubkey_key);
+
+        // Parse the public key or certificate
+        match key_or_cert {
+            Ok(pk_or_cert) => {
+                debug!("is_real = {is_real:?}");
+
+                // Handle certificates specifically
+                let pubkey = match pk_or_cert {
+                    PublicKeyOrCertificate::PublicKey { ref key, .. } => key.clone(),
+                    PublicKeyOrCertificate::Certificate(ref cert) => {
+                        if !cert.cert_type().is_user() {
+                            warn!("Certificate is not a user certificate");
+                            reject_auth_request(until, &mut self.write, auth_request).await?;
+                            return Ok(());
+                        }
+
+                        // Validate certificate expiration. The bounds are None
+                        // for OpenSSH's "always valid" sentinels (PROTOCOL.certkeys),
+                        // which skips the corresponding check.
+                        let now = SystemTime::now();
+                        if cert.valid_after_time().map(|t| now < t).unwrap_or_default()
+                            || cert
+                                .valid_before_time()
+                                .map(|t| now > t)
+                                .unwrap_or_default()
+                        {
+                            warn!("Certificate is expired or not yet valid");
+                            reject_auth_request(until, &mut self.write, auth_request).await?;
+                            return Ok(());
+                        }
+
+                        // Verify the certificate’s signature
+                        if cert.verify_signature().is_err() {
+                            warn!("Certificate signature is invalid");
+                            reject_auth_request(until, &mut self.write, auth_request).await?;
+                            return Ok(());
+                        }
+
+                        // Use certificate's public key for authentication
+                        PublicKey::new(cert.public_key().clone(), "")
+                    }
+                };
+
+                // The algorithm named in the request (RFC 4252 §7). For a
+                // certificate, the signature algorithm its type maps to.
+                let requested_algo = match pk_or_cert {
+                    PublicKeyOrCertificate::PublicKey { .. } => {
+                        ssh_key::Algorithm::new(&pubkey_algo)
+                    }
+                    PublicKeyOrCertificate::Certificate(_) => {
+                        ssh_key::Algorithm::new_certificate_ext(&pubkey_algo)
+                    }
+                };
 
                 if is_real != 0 {
-                    let pos0 = r.position;
-                    let sent_pk_ok = if let Some(CurrentRequest::PublicKey { sent_pk_ok, .. }) =
-                        auth_request.current
+                    // `r` decodes the tail of `original_packet`, so the
+                    // signed prefix is everything it has consumed so far.
+                    let sig_init_buffer = {
+                        let init_len = original_packet.len() - r.remaining_len();
+                        #[allow(clippy::indexing_slicing)] // length checked
+                        &original_packet[0..init_len]
+                    };
+
+                    let accepted_probe_matches = if let Some(CurrentRequest::PublicKey {
+                        key,
+                        algo,
+                        sent_pk_ok,
+                    }) = &auth_request.current
                     {
-                        sent_pk_ok
+                        *sent_pk_ok
+                            && algo.as_slice() == pubkey_algo.as_bytes()
+                            && key.as_slice() == pubkey_key.as_ref()
                     } else {
                         false
                     };
 
-                    let signature = r.read_string().map_err(crate::Error::from)?;
-                    debug!("signature = {:?}", signature);
-                    let mut s = signature.reader(0);
-                    let algo_ = s.read_string().map_err(crate::Error::from)?;
-                    if let Some(hash) = key::SignatureHash::from_rsa_hostkey_algo(algo_) {
-                        pubkey.set_algorithm(hash);
-                    }
-                    debug!("algo_: {:?}", algo_);
-                    let sig = s.read_string().map_err(crate::Error::from)?;
-                    #[allow(clippy::indexing_slicing)] // length checked
-                    let init = &buf[0..pos0];
+                    let encoded_signature = map_err!(Vec::<u8>::decode(r))?;
 
-                    let is_valid = if sent_pk_ok && user == auth_user {
+                    let mut signature_reader =
+                        map_err!(Decoder::new(encoded_signature.as_slice()))?;
+                    let sig = map_err!(Signature::decode(&mut signature_reader))?;
+                    map_err!(ensure_end(&signature_reader))?;
+                    map_err!(ensure_end(r))?;
+
+                    // RFC 4252 §7 / RFC 8332 §3: the signature must use the
+                    // algorithm named in the request. Otherwise a client can
+                    // announce rsa-sha2-512 and sign with ssh-rsa (SHA-1).
+                    let algorithm = match requested_algo {
+                        Ok(algo) if algo == sig.algorithm() => algo,
+                        _ => {
+                            debug!("signature algorithm does not match the requested one");
+                            auth_user.clear();
+                            reject_auth_request(until, &mut self.write, auth_request).await?;
+                            return Ok(());
+                        }
+                    };
+
+                    let is_valid = if accepted_probe_matches && user == auth_user {
                         true
-                    } else if auth_user.is_empty() {
+                    } else {
                         auth_user.clear();
                         auth_user.push_str(user);
-                        let auth = handler.auth_publickey_offered(user, &pubkey).await?;
+                        let offer = PublicKeyOffer {
+                            public_key: &pubkey,
+                            algorithm: &algorithm,
+                        };
+                        let auth = handler.auth_publickey_offered(user, offer).await?;
                         auth == Auth::Accept
-                    } else {
-                        false
                     };
+
                     if is_valid {
                         let session_id = self.session_id.as_ref();
                         #[allow(clippy::blocks_in_conditions)]
                         if SIGNATURE_BUFFER.with(|buf| {
                             let mut buf = buf.borrow_mut();
                             buf.clear();
-                            buf.extend_ssh_string(session_id);
-                            buf.extend(init);
-                            // Verify signature.
-                            pubkey.verify_client_auth(&buf, sig)
-                        }) {
+                            map_err!(session_id.encode(&mut *buf))?;
+                            buf.extend_from_slice(sig_init_buffer);
+
+                            Ok(Verifier::verify(&pubkey, &buf, &sig).is_ok())
+                        })? {
                             debug!("signature verified");
-                            let auth = handler.auth_publickey(user, &pubkey).await?;
+                            let auth = match pk_or_cert {
+                                PublicKeyOrCertificate::PublicKey { ref key, .. } => {
+                                    let key = VerifiedPublicKey {
+                                        public_key: key,
+                                        algorithm: &algorithm,
+                                    };
+                                    handler.auth_publickey(user, key).await?
+                                }
+                                PublicKeyOrCertificate::Certificate(ref cert) => {
+                                    handler.auth_openssh_certificate(user, cert).await?
+                                }
+                            };
 
                             if auth == Auth::Accept {
                                 server_auth_request_success(&mut self.write);
                                 self.state = EncryptedState::InitCompression;
                             } else {
                                 if let Auth::Reject {
-                                    proceed_with_methods: Some(proceed_with_methods),
+                                    proceed_with_methods,
+                                    partial_success,
                                 } = auth
                                 {
-                                    auth_request.methods = proceed_with_methods;
+                                    auth_request.partial_success = partial_success;
+                                    if let Some(methods) = proceed_with_methods {
+                                        auth_request.methods = methods;
+                                    }
                                 }
-                                auth_request.partial_success = false;
                                 auth_user.clear();
-                                reject_auth_request(until, &mut self.write, auth_request).await;
+                                reject_auth_request(until, &mut self.write, auth_request).await?;
                             }
                         } else {
                             debug!("signature wrong");
-                            reject_auth_request(until, &mut self.write, auth_request).await;
+                            auth_user.clear();
+                            reject_auth_request(until, &mut self.write, auth_request).await?;
                         }
                     } else {
-                        reject_auth_request(until, &mut self.write, auth_request).await;
+                        auth_user.clear();
+                        reject_auth_request(until, &mut self.write, auth_request).await?;
                     }
                     Ok(())
                 } else {
+                    map_err!(ensure_end(r))?;
                     auth_user.clear();
+                    let Ok(algorithm) = requested_algo else {
+                        // Not reached: decoding the key already parsed this
+                        // name. A signed request would be rejected anyway.
+                        debug!("unknown public key algorithm: {pubkey_algo:?}");
+                        reject_auth_request(until, &mut self.write, auth_request).await?;
+                        return Ok(());
+                    };
                     auth_user.push_str(user);
-                    let auth = handler.auth_publickey_offered(user, &pubkey).await?;
+                    let offer = PublicKeyOffer {
+                        public_key: &pubkey,
+                        algorithm: &algorithm,
+                    };
+                    let auth = handler.auth_publickey_offered(user, offer).await?;
                     match auth {
                         Auth::Accept => {
-                            let mut public_key = CryptoVec::new();
-                            public_key.extend(pubkey_key);
+                            let mut public_key = Vec::new();
+                            public_key.extend_from_slice(&pubkey_key);
 
-                            let mut algo = CryptoVec::new();
-                            algo.extend(pubkey_algo);
-                            debug!("pubkey_key: {:?}", pubkey_key);
+                            let mut algo = Vec::new();
+                            algo.extend_from_slice(pubkey_algo.as_bytes());
+                            debug!("pubkey_key: {pubkey_key:?}");
                             push_packet!(self.write, {
                                 self.write.push(msg::USERAUTH_PK_OK);
-                                self.write.extend_ssh_string(pubkey_algo);
-                                self.write.extend_ssh_string(pubkey_key);
+                                map_err!(pubkey_algo.encode(&mut self.write))?;
+                                map_err!(pubkey_key.encode(&mut self.write))?;
                             });
 
                             auth_request.current = Some(CurrentRequest::PublicKey {
@@ -506,72 +1430,95 @@ impl Encrypted {
                         }
                         auth => {
                             if let Auth::Reject {
-                                proceed_with_methods: Some(proceed_with_methods),
+                                proceed_with_methods,
+                                partial_success,
                             } = auth
                             {
-                                auth_request.methods = proceed_with_methods;
+                                auth_request.partial_success = partial_success;
+                                if let Some(methods) = proceed_with_methods {
+                                    auth_request.methods = methods;
+                                }
                             }
-                            auth_request.partial_success = false;
                             auth_user.clear();
-                            reject_auth_request(until, &mut self.write, auth_request).await;
+                            reject_auth_request(until, &mut self.write, auth_request).await?;
                         }
                     }
                     Ok(())
                 }
             }
-            Err(russh_keys::Error::CouldNotReadKey) | Err(russh_keys::Error::KeyIsCorrupt) => {
-                reject_auth_request(until, &mut self.write, auth_request).await;
-                Ok(())
-            }
-            Err(e) => Err(crate::Error::from(e).into()),
+            Err(e) => match e {
+                ssh_key::Error::AlgorithmUnknown
+                | ssh_key::Error::AlgorithmUnsupported { .. }
+                | ssh_key::Error::CertificateValidation
+                | ssh_key::Error::Time => {
+                    debug!("public key error: {e}");
+                    reject_auth_request(until, &mut self.write, auth_request).await?;
+                    Ok(())
+                }
+                e => Err(crate::Error::from(e).into()),
+            },
         }
     }
 }
 
 async fn reject_auth_request(
     until: Instant,
-    write: &mut CryptoVec,
+    write: &mut Vec<u8>,
     auth_request: &mut AuthRequest,
-) {
-    debug!("rejecting {:?}", auth_request);
+) -> Result<(), Error> {
+    debug!("rejecting {auth_request:?}");
     push_packet!(write, {
         write.push(msg::USERAUTH_FAILURE);
-        write.extend_list(auth_request.methods.into_iter());
+        NameList::from(&auth_request.methods).encode(write)?;
         write.push(auth_request.partial_success as u8);
     });
     auth_request.current = None;
-    auth_request.rejection_count += 1;
+    if !auth_request.partial_success {
+        auth_request.rejection_count += 1;
+    }
     debug!("packet pushed");
-    tokio::time::sleep_until(until).await
+    tokio::time::sleep_until(until).await;
+    Ok(())
 }
 
-fn server_auth_request_success(buffer: &mut CryptoVec) {
+fn server_auth_request_success(buffer: &mut Vec<u8>) {
     push_packet!(buffer, {
         buffer.push(msg::USERAUTH_SUCCESS);
     })
 }
 
-async fn read_userauth_info_response<H: Handler + Send>(
+async fn read_userauth_info_response<H: Handler + Send, R: Reader>(
     until: Instant,
     handler: &mut H,
-    write: &mut CryptoVec,
+    write: &mut Vec<u8>,
     auth_request: &mut AuthRequest,
     user: &str,
-    b: &[u8],
+    r: &mut Decoder<R>,
 ) -> Result<bool, H::Error> {
     if let Some(CurrentRequest::KeyboardInteractive { ref submethods }) = auth_request.current {
-        let mut r = b.reader(1);
-        let n = r.read_u32().map_err(crate::Error::from)?;
-        let response = Response { pos: r, n };
+        let n = map_err!(u32::decode(r))?;
+
+        // Bound both allocation and iteration by remaining packet data to
+        // prevent a malicious client from causing a multi-GB allocation or
+        // billions of loop iterations with a crafted count.
+        // Each response needs at least 4 bytes (length prefix).
+        let max_responses = r.remaining_len().saturating_add(3) / 4;
+        let n = (n as usize).min(max_responses);
+        let mut responses = Vec::with_capacity(n);
+        for _ in 0..n {
+            responses.push(Bytes::decode(r).ok())
+        }
+        map_err!(ensure_end(r))?;
+
         let auth = handler
-            .auth_keyboard_interactive(user, submethods, Some(response))
+            .auth_keyboard_interactive(user, submethods, Some(Response(&mut responses.into_iter())))
             .await?;
         let resp = reply_userauth_info_response(until, auth_request, write, auth)
             .await
             .map_err(H::Error::from)?;
         Ok(resp)
     } else {
-        reject_auth_request(until, write, auth_request).await;
+        reject_auth_request(until, write, auth_request).await?;
         Ok(false)
     }
 }
@@ -579,7 +1526,7 @@ async fn read_userauth_info_response<H: Handler + Send>(
 async fn reply_userauth_info_response(
     until: Instant,
     auth_request: &mut AuthRequest,
-    write: &mut CryptoVec,
+    write: &mut Vec<u8>,
     auth: Auth,
 ) -> Result<bool, Error> {
     match auth {
@@ -589,12 +1536,13 @@ async fn reply_userauth_info_response(
         }
         Auth::Reject {
             proceed_with_methods,
+            partial_success,
         } => {
             if let Some(proceed_with_methods) = proceed_with_methods {
                 auth_request.methods = proceed_with_methods;
             }
-            auth_request.partial_success = false;
-            reject_auth_request(until, write, auth_request).await;
+            auth_request.partial_success = partial_success;
+            reject_auth_request(until, write, auth_request).await?;
             Ok(false)
         }
         Auth::Partial {
@@ -603,77 +1551,93 @@ async fn reply_userauth_info_response(
             prompts,
         } => {
             push_packet!(write, {
-                write.push(msg::USERAUTH_INFO_REQUEST);
-                write.extend_ssh_string(name.as_bytes());
-                write.extend_ssh_string(instructions.as_bytes());
-                write.extend_ssh_string(b""); // lang, should be empty
-                write.push_u32_be(prompts.len() as u32);
+                msg::USERAUTH_INFO_REQUEST.encode(write)?;
+                name.as_ref().encode(write)?;
+                instructions.as_ref().encode(write)?;
+                "".encode(write)?; // lang, should be empty
+                prompts.len().encode(write)?;
                 for &(ref a, b) in prompts.iter() {
-                    write.extend_ssh_string(a.as_bytes());
-                    write.push(b as u8);
+                    a.as_ref().encode(write)?;
+                    (b as u8).encode(write)?;
                 }
-            });
+                Ok::<(), crate::Error>(())
+            })?;
             Ok(false)
         }
-        Auth::UnsupportedMethod => unreachable!(),
+        Auth::UnsupportedMethod => Err(Error::UnsupportedAuthMethod),
     }
 }
 
 impl Session {
-    async fn server_read_authenticated<H: Handler + Send>(
+    async fn server_read_authenticated<H: Handler + Send, R: Reader>(
         &mut self,
         handler: &mut H,
-        buf: &[u8],
+        msg: u8,
+        r: &mut Decoder<R>,
     ) -> Result<(), H::Error> {
-        #[allow(clippy::indexing_slicing)] // length checked
-        {
-            trace!(
-                "authenticated buf = {:?}",
-                &buf[..std::cmp::min(buf.len(), 100)]
-            );
-        }
-        match buf.first() {
-            Some(&msg::CHANNEL_OPEN) => self
-                .server_handle_channel_open(handler, buf)
-                .await
-                .map(|_| ()),
-            Some(&msg::CHANNEL_CLOSE) => {
-                let mut r = buf.reader(1);
-                let channel_num = ChannelId(r.read_u32().map_err(crate::Error::from)?);
+        match msg {
+            msg::CHANNEL_OPEN => self.server_handle_channel_open(handler, r).await,
+            msg::CHANNEL_CLOSE => {
+                let channel_num = map_err!(ChannelId::decode(r))?;
+                map_err!(ensure_end(r))?;
+                if !self.common.is_established_channel(channel_num) {
+                    return Ok(());
+                }
                 if let Some(ref mut enc) = self.common.encrypted {
-                    enc.channels.remove(&channel_num);
+                    // Reply with CHANNEL_CLOSE per RFC 4254 Section 5.3.
+                    enc.close_from_peer(channel_num)?;
+                }
+                // Forward the close to the channel before removing it, so that
+                // consumers waiting on `Channel::wait()` receive an explicit
+                // `ChannelMsg::Close` instead of just seeing `None`.
+                if let Some(chan) = self.channels.get(&channel_num) {
+                    chan.send(ChannelMsg::Close).await.unwrap_or(())
                 }
                 self.channels.remove(&channel_num);
-                debug!("handler.channel_close {:?}", channel_num);
+                debug!("handler.channel_close {channel_num:?}");
                 handler.channel_close(channel_num, self).await
             }
-            Some(&msg::CHANNEL_EOF) => {
-                let mut r = buf.reader(1);
-                let channel_num = ChannelId(r.read_u32().map_err(crate::Error::from)?);
-                if let Some(chan) = self.channels.get(&channel_num) {
-                    chan.send(ChannelMsg::Eof).unwrap_or(())
+            msg::CHANNEL_EOF => {
+                let channel_num = map_err!(ChannelId::decode(r))?;
+                map_err!(ensure_end(r))?;
+                if !self.common.is_established_channel(channel_num) {
+                    return Ok(());
                 }
-                debug!("handler.channel_eof {:?}", channel_num);
+                if let Some(chan) = self.channels.get(&channel_num) {
+                    chan.send(ChannelMsg::Eof).await.unwrap_or(())
+                }
+                debug!("handler.channel_eof {channel_num:?}");
                 handler.channel_eof(channel_num, self).await
             }
-            Some(&msg::CHANNEL_EXTENDED_DATA) | Some(&msg::CHANNEL_DATA) => {
-                let mut r = buf.reader(1);
-                let channel_num = ChannelId(r.read_u32().map_err(crate::Error::from)?);
+            msg::CHANNEL_EXTENDED_DATA | msg::CHANNEL_DATA => {
+                let channel_num = map_err!(ChannelId::decode(r))?;
+                if !self.common.is_established_channel(channel_num) {
+                    return Ok(());
+                }
 
-                let ext = if buf.first() == Some(&msg::CHANNEL_DATA) {
+                let ext = if msg == msg::CHANNEL_DATA {
                     None
                 } else {
-                    Some(r.read_u32().map_err(crate::Error::from)?)
+                    Some(map_err!(u32::decode(r))?)
                 };
-                trace!("handler.data {:?} {:?}", ext, channel_num);
-                let data = r.read_string().map_err(crate::Error::from)?;
+                trace!("handler.data {ext:?} {channel_num:?}");
+                let data = map_err!(Bytes::decode(r))?;
+                map_err!(ensure_end(r))?;
                 let target = self.target_window_size;
+                let read = self
+                    .channels
+                    .get(&channel_num)
+                    .is_some_and(|chan| !chan.is_closed());
 
                 if let Some(ref mut enc) = self.common.encrypted {
-                    if enc.adjust_window_size(channel_num, data, target) {
-                        let window = handler.adjust_window(channel_num, self.target_window_size);
-                        if window > 0 {
-                            self.target_window_size = window
+                    match enc.data_received(channel_num, &data, target, read)? {
+                        DataReceived::Dropped => return Ok(()),
+                        DataReceived::Accepted => {}
+                        DataReceived::WindowAdjusted => {
+                            let window = handler.adjust_window(channel_num, self.target_window_size);
+                            if window > 0 {
+                                self.target_window_size = window
+                            }
                         }
                     }
                 }
@@ -682,54 +1646,67 @@ impl Session {
                     if let Some(chan) = self.channels.get(&channel_num) {
                         chan.send(ChannelMsg::ExtendedData {
                             ext,
-                            data: CryptoVec::from_slice(data),
+                            data: data.clone(),
                         })
+                        .await
                         .unwrap_or(())
                     }
-                    handler.extended_data(channel_num, ext, data, self).await
+                    handler.extended_data(channel_num, ext, &data, self).await
                 } else {
                     if let Some(chan) = self.channels.get(&channel_num) {
-                        chan.send(ChannelMsg::Data {
-                            data: CryptoVec::from_slice(data),
-                        })
-                        .unwrap_or(())
+                        chan.send(ChannelMsg::Data { data: data.clone() })
+                            .await
+                            .unwrap_or(())
                     }
-                    handler.data(channel_num, data, self).await
+                    handler.data(channel_num, &data, self).await
                 }
             }
 
-            Some(&msg::CHANNEL_WINDOW_ADJUST) => {
-                let mut r = buf.reader(1);
-                let channel_num = ChannelId(r.read_u32().map_err(crate::Error::from)?);
-                let amount = r.read_u32().map_err(crate::Error::from)?;
+            msg::CHANNEL_WINDOW_ADJUST => {
+                let channel_num = map_err!(ChannelId::decode(r))?;
+                let amount = map_err!(u32::decode(r))?;
+                map_err!(ensure_end(r))?;
+                if !self.common.is_established_channel(channel_num) {
+                    return Ok(());
+                }
                 let mut new_size = 0;
                 if let Some(ref mut enc) = self.common.encrypted {
-                    if let Some(channel) = enc.channels.get_mut(&channel_num) {
-                        channel.recipient_window_size += amount;
-                        new_size = channel.recipient_window_size;
-                    } else {
-                        return Err(Error::WrongChannel.into());
-                    }
+                    let channel = enc
+                        .channels
+                        .get_mut(&channel_num)
+                        .ok_or(Error::Inconsistent)?;
+                    new_size = channel.recipient_window_size.saturating_add(amount);
+                    channel.recipient_window_size = new_size;
                 }
-                if let Some(ref mut enc) = self.common.encrypted {
-                    enc.flush_pending(channel_num);
+                let is_rekeying = self.kex.active();
+                let common = &mut self.common;
+                if let Some(enc) = common.encrypted.as_mut() {
+                    new_size -= enc.flush_pending_with_writer(
+                        &mut common.packet_writer,
+                        channel_num,
+                        is_rekeying,
+                    )? as u32;
                 }
                 if let Some(chan) = self.channels.get(&channel_num) {
-                    *chan.window_size().lock().await = new_size;
-
-                    chan.send(ChannelMsg::WindowAdjusted { new_size })
-                        .unwrap_or(())
+                    chan.window_size().grow(amount).await;
+                    // Use try_send to avoid blocking the session loop when channel buffer is full.
+                    // WindowAdjusted is informational - the critical side effect (updating
+                    // WindowSizeRef and notifying ChannelTx) already happens in grow().
+                    let _ = chan.try_send(ChannelMsg::WindowAdjusted { new_size });
                 }
-                debug!("handler.window_adjusted {:?}", channel_num);
+                debug!("handler.window_adjusted {channel_num:?}");
                 handler.window_adjusted(channel_num, new_size, self).await
             }
 
-            Some(&msg::CHANNEL_OPEN_CONFIRMATION) => {
+            msg::CHANNEL_OPEN_CONFIRMATION => {
                 debug!("channel_open_confirmation");
-                let mut reader = buf.reader(1);
-                let msg = ChannelOpenConfirmation::parse(&mut reader)?;
+                let msg = ChannelOpenConfirmation::parse(r)?;
+                map_err!(ensure_end(r))?;
                 let local_id = ChannelId(msg.recipient_channel);
 
+                if !self.common.is_pending_channel_open(local_id) {
+                    return Err(Error::Inconsistent.into());
+                }
                 if let Some(ref mut enc) = self.common.encrypted {
                     if let Some(parameters) = enc.channels.get_mut(&local_id) {
                         parameters.confirm(&msg);
@@ -748,9 +1725,10 @@ impl Session {
                             max_packet_size: msg.maximum_packet_size,
                             window_size: msg.initial_window_size,
                         })
+                        .await
                         .unwrap_or(());
                 } else {
-                    error!("no channel for id {:?}", local_id);
+                    error!("no channel for id {local_id:?}");
                 }
                 handler
                     .channel_open_confirmation(
@@ -762,70 +1740,101 @@ impl Session {
                     .await
             }
 
-            Some(&msg::CHANNEL_REQUEST) => {
-                let mut r = buf.reader(1);
-                let channel_num = ChannelId(r.read_u32().map_err(crate::Error::from)?);
-                let req_type = r.read_string().map_err(crate::Error::from)?;
-                let wants_reply = r.read_byte().map_err(crate::Error::from)?;
-                if let Some(ref mut enc) = self.common.encrypted {
-                    if let Some(channel) = enc.channels.get_mut(&channel_num) {
-                        channel.wants_reply = wants_reply != 0;
-                    }
+            msg::CHANNEL_REQUEST => {
+                let channel_num = map_err!(ChannelId::decode(r))?;
+                let req_type = map_err!(String::decode(r))?;
+                let wants_reply = map_err!(u8::decode(r))?;
+                if let Some(ref mut enc) = self.common.encrypted
+                    && let Some(channel) = enc.channels.get_mut(&channel_num)
+                {
+                    channel.wants_reply = wants_reply != 0;
                 }
-                match req_type {
-                    b"pty-req" => {
-                        let term =
-                            std::str::from_utf8(r.read_string().map_err(crate::Error::from)?)
-                                .map_err(crate::Error::from)?;
-                        let col_width = r.read_u32().map_err(crate::Error::from)?;
-                        let row_height = r.read_u32().map_err(crate::Error::from)?;
-                        let pix_width = r.read_u32().map_err(crate::Error::from)?;
-                        let pix_height = r.read_u32().map_err(crate::Error::from)?;
+                if !self.common.is_established_channel(channel_num) {
+                    // Request for a channel that was never opened (or whose open
+                    // was denied): drop it without invoking any handler callback.
+                    return Ok(());
+                }
+                if !self.common.is_session_channel(channel_num) {
+                    // RFC 4254 section 6 defines every request below for session channels only
+                    debug!("rejecting {req_type} request on non-session channel {channel_num:?}");
+                    self.channel_failure(channel_num)?;
+                    return Ok(());
+                }
+                match req_type.as_str() {
+                    "pty-req" => {
+                        let term = map_err!(String::decode(r))?;
+                        let col_width = map_err!(u32::decode(r))?;
+                        let row_height = map_err!(u32::decode(r))?;
+                        let pix_width = map_err!(u32::decode(r))?;
+                        let pix_height = map_err!(u32::decode(r))?;
                         let mut modes = [(Pty::TTY_OP_END, 0); 130];
                         let mut i = 0;
                         {
-                            let mode_string = r.read_string().map_err(crate::Error::from)?;
-                            while 5 * i < mode_string.len() {
+                            let mode_string = map_err!(Bytes::decode(r))?;
+                            let mut mode_bytes = mode_string.as_ref();
+                            while !mode_bytes.is_empty() {
                                 #[allow(clippy::indexing_slicing)] // length checked
-                                let code = mode_string[5 * i];
+                                let code = mode_bytes[0];
                                 if code == 0 {
+                                    if mode_bytes.len() != 1 {
+                                        return Err(Error::Inconsistent.into());
+                                    }
                                     break;
                                 }
+                                if mode_bytes.len() < 5 {
+                                    return Err(Error::Inconsistent.into());
+                                }
                                 #[allow(clippy::indexing_slicing)] // length checked
-                                let num = BigEndian::read_u32(&mode_string[5 * i + 1..]);
-                                debug!("code = {:?}", code);
+                                let num = BigEndian::read_u32(&mode_bytes[1..5]);
+                                debug!("code = {code:?}");
+                                if i >= modes.len() {
+                                    error!("pty-req: too many pty codes");
+                                    return Err(Error::Inconsistent.into());
+                                }
                                 if let Some(code) = Pty::from_u8(code) {
-                                    #[allow(clippy::indexing_slicing)] // length checked
-                                    if i < 130 {
+                                    #[allow(clippy::indexing_slicing)]
+                                    // i < modes.len() checked above
+                                    {
                                         modes[i] = (code, num);
-                                    } else {
-                                        error!("pty-req: too many pty codes");
                                     }
                                 } else {
-                                    info!("pty-req: unknown pty code {:?}", code);
+                                    info!("pty-req: unknown pty code {code:?}");
                                 }
-                                i += 1
+                                i += 1;
+
+                                #[allow(clippy::indexing_slicing, reason = "length checked")]
+                                {
+                                    mode_bytes = &mode_bytes[5..];
+                                }
                             }
                         }
+                        map_err!(ensure_end(r))?;
 
                         if let Some(chan) = self.channels.get(&channel_num) {
-                            let _ = chan.send(ChannelMsg::RequestPty {
-                                want_reply: true,
-                                term: term.into(),
-                                col_width,
-                                row_height,
-                                pix_width,
-                                pix_height,
-                                terminal_modes: modes.into(),
-                            });
+                            // Only the first `i` entries were decoded from the
+                            // request; the rest of `modes` is padding and must
+                            // not be passed on as if the client had sent it.
+                            #[allow(clippy::indexing_slicing)] // `i <= modes.len()` checked above
+                            let terminal_modes = modes[..i].to_vec();
+                            let _ = chan
+                                .send(ChannelMsg::RequestPty {
+                                    want_reply: true,
+                                    term: term.clone(),
+                                    col_width,
+                                    row_height,
+                                    pix_width,
+                                    pix_height,
+                                    terminal_modes,
+                                })
+                                .await;
                         }
 
-                        debug!("handler.pty_request {:?}", channel_num);
+                        debug!("handler.pty_request {channel_num:?}");
                         #[allow(clippy::indexing_slicing)] // `modes` length checked
                         handler
                             .pty_request(
                                 channel_num,
-                                term,
+                                &term,
                                 col_width,
                                 row_height,
                                 pix_width,
@@ -835,120 +1844,131 @@ impl Session {
                             )
                             .await
                     }
-                    b"x11-req" => {
-                        let single_connection = r.read_byte().map_err(crate::Error::from)? != 0;
-                        let x11_auth_protocol =
-                            std::str::from_utf8(r.read_string().map_err(crate::Error::from)?)
-                                .map_err(crate::Error::from)?;
-                        let x11_auth_cookie =
-                            std::str::from_utf8(r.read_string().map_err(crate::Error::from)?)
-                                .map_err(crate::Error::from)?;
-                        let x11_screen_number = r.read_u32().map_err(crate::Error::from)?;
+                    "x11-req" => {
+                        let single_connection = map_err!(u8::decode(r))? != 0;
+                        let x11_auth_protocol = map_err!(String::decode(r))?;
+                        let x11_auth_cookie = map_err!(String::decode(r))?;
+                        let x11_screen_number = map_err!(u32::decode(r))?;
+                        map_err!(ensure_end(r))?;
 
                         if let Some(chan) = self.channels.get(&channel_num) {
-                            let _ = chan.send(ChannelMsg::RequestX11 {
-                                want_reply: true,
-                                single_connection,
-                                x11_authentication_cookie: x11_auth_cookie.into(),
-                                x11_authentication_protocol: x11_auth_protocol.into(),
-                                x11_screen_number,
-                            });
+                            let _ = chan
+                                .send(ChannelMsg::RequestX11 {
+                                    want_reply: true,
+                                    single_connection,
+                                    x11_authentication_cookie: x11_auth_cookie.clone(),
+                                    x11_authentication_protocol: x11_auth_protocol.clone(),
+                                    x11_screen_number,
+                                })
+                                .await;
                         }
-                        debug!("handler.x11_request {:?}", channel_num);
+                        debug!("handler.x11_request {channel_num:?}");
                         handler
                             .x11_request(
                                 channel_num,
                                 single_connection,
-                                x11_auth_protocol,
-                                x11_auth_cookie,
+                                &x11_auth_protocol,
+                                &x11_auth_cookie,
                                 x11_screen_number,
                                 self,
                             )
                             .await
                     }
-                    b"env" => {
-                        let env_variable =
-                            std::str::from_utf8(r.read_string().map_err(crate::Error::from)?)
-                                .map_err(crate::Error::from)?;
-                        let env_value =
-                            std::str::from_utf8(r.read_string().map_err(crate::Error::from)?)
-                                .map_err(crate::Error::from)?;
+                    "env" => {
+                        let env_variable = map_err!(String::decode(r))?;
+                        let env_value = map_err!(String::decode(r))?;
+                        map_err!(ensure_end(r))?;
 
                         if let Some(chan) = self.channels.get(&channel_num) {
-                            let _ = chan.send(ChannelMsg::SetEnv {
-                                want_reply: true,
-                                variable_name: env_variable.into(),
-                                variable_value: env_value.into(),
-                            });
+                            let _ = chan
+                                .send(ChannelMsg::SetEnv {
+                                    want_reply: true,
+                                    variable_name: env_variable.clone(),
+                                    variable_value: env_value.clone(),
+                                })
+                                .await;
                         }
 
-                        debug!("handler.env_request {:?}", channel_num);
+                        debug!("handler.env_request {channel_num:?}");
                         handler
-                            .env_request(channel_num, env_variable, env_value, self)
+                            .env_request(channel_num, &env_variable, &env_value, self)
                             .await
                     }
-                    b"shell" => {
+                    "shell" => {
+                        map_err!(ensure_end(r))?;
                         if let Some(chan) = self.channels.get(&channel_num) {
-                            let _ = chan.send(ChannelMsg::RequestShell { want_reply: true });
+                            let _ = chan
+                                .send(ChannelMsg::RequestShell { want_reply: true })
+                                .await;
                         }
-                        debug!("handler.shell_request {:?}", channel_num);
+                        debug!("handler.shell_request {channel_num:?}");
                         handler.shell_request(channel_num, self).await
                     }
-                    b"auth-agent-req@openssh.com" => {
+                    "auth-agent-req@openssh.com" => {
+                        map_err!(ensure_end(r))?;
                         if let Some(chan) = self.channels.get(&channel_num) {
-                            let _ = chan.send(ChannelMsg::AgentForward { want_reply: true });
+                            let _ = chan
+                                .send(ChannelMsg::AgentForward { want_reply: true })
+                                .await;
                         }
-                        debug!("handler.agent_request {:?}", channel_num);
+                        debug!("handler.agent_request {channel_num:?}");
 
                         let response = handler.agent_request(channel_num, self).await?;
                         if response {
-                            self.request_success()
+                            self.channel_success(channel_num)?
                         } else {
-                            self.request_failure()
+                            self.channel_failure(channel_num)?
                         }
                         Ok(())
                     }
-                    b"exec" => {
-                        let req = r.read_string().map_err(crate::Error::from)?;
+                    "exec" => {
+                        let req = map_err!(Bytes::decode(r))?;
+                        map_err!(ensure_end(r))?;
                         if let Some(chan) = self.channels.get(&channel_num) {
-                            let _ = chan.send(ChannelMsg::Exec {
-                                want_reply: true,
-                                command: req.into(),
-                            });
+                            let _ = chan
+                                .send(ChannelMsg::Exec {
+                                    want_reply: true,
+                                    command: req.to_vec(),
+                                })
+                                .await;
                         }
-                        debug!("handler.exec_request {:?}", channel_num);
-                        handler.exec_request(channel_num, req, self).await
+                        debug!("handler.exec_request {channel_num:?}");
+                        handler.exec_request(channel_num, &req, self).await
                     }
-                    b"subsystem" => {
-                        let name =
-                            std::str::from_utf8(r.read_string().map_err(crate::Error::from)?)
-                                .map_err(crate::Error::from)?;
+                    "subsystem" => {
+                        let name = map_err!(String::decode(r))?;
+                        map_err!(ensure_end(r))?;
 
                         if let Some(chan) = self.channels.get(&channel_num) {
-                            let _ = chan.send(ChannelMsg::RequestSubsystem {
-                                want_reply: true,
-                                name: name.into(),
-                            });
+                            let _ = chan
+                                .send(ChannelMsg::RequestSubsystem {
+                                    want_reply: true,
+                                    name: name.clone(),
+                                })
+                                .await;
                         }
-                        debug!("handler.subsystem_request {:?}", channel_num);
-                        handler.subsystem_request(channel_num, name, self).await
+                        debug!("handler.subsystem_request {channel_num:?}");
+                        handler.subsystem_request(channel_num, &name, self).await
                     }
-                    b"window-change" => {
-                        let col_width = r.read_u32().map_err(crate::Error::from)?;
-                        let row_height = r.read_u32().map_err(crate::Error::from)?;
-                        let pix_width = r.read_u32().map_err(crate::Error::from)?;
-                        let pix_height = r.read_u32().map_err(crate::Error::from)?;
+                    "window-change" => {
+                        let col_width = map_err!(u32::decode(r))?;
+                        let row_height = map_err!(u32::decode(r))?;
+                        let pix_width = map_err!(u32::decode(r))?;
+                        let pix_height = map_err!(u32::decode(r))?;
+                        map_err!(ensure_end(r))?;
 
                         if let Some(chan) = self.channels.get(&channel_num) {
-                            let _ = chan.send(ChannelMsg::WindowChange {
-                                col_width,
-                                row_height,
-                                pix_width,
-                                pix_height,
-                            });
+                            let _ = chan
+                                .send(ChannelMsg::WindowChange {
+                                    col_width,
+                                    row_height,
+                                    pix_width,
+                                    pix_height,
+                                })
+                                .await;
                         }
 
-                        debug!("handler.window_change {:?}", channel_num);
+                        debug!("handler.window_change {channel_num:?}");
                         handler
                             .window_change_request(
                                 channel_num,
@@ -960,96 +1980,118 @@ impl Session {
                             )
                             .await
                     }
-                    b"signal" => {
-                        let signal = Sig::from_name(r.read_string().map_err(crate::Error::from)?)?;
+                    "signal" => {
+                        let signal = Sig::from_name(&map_err!(String::decode(r))?);
+                        map_err!(ensure_end(r))?;
                         if let Some(chan) = self.channels.get(&channel_num) {
                             chan.send(ChannelMsg::Signal {
                                 signal: signal.clone(),
                             })
+                            .await
                             .unwrap_or(())
                         }
-                        debug!("handler.signal {:?} {:?}", channel_num, signal);
+                        debug!("handler.signal {channel_num:?} {signal:?}");
                         handler.signal(channel_num, signal, self).await
                     }
                     x => {
-                        warn!("unknown channel request {}", String::from_utf8_lossy(x));
-                        self.channel_failure(channel_num);
+                        warn!("unknown channel request {x}");
+                        self.channel_failure(channel_num)?;
                         Ok(())
                     }
                 }
             }
-            Some(&msg::GLOBAL_REQUEST) => {
-                let mut r = buf.reader(1);
-                let req_type = r.read_string().map_err(crate::Error::from)?;
-                self.common.wants_reply = r.read_byte().map_err(crate::Error::from)? != 0;
-                match req_type {
-                    b"tcpip-forward" => {
-                        let address =
-                            std::str::from_utf8(r.read_string().map_err(crate::Error::from)?)
-                                .map_err(crate::Error::from)?;
-                        let port = r.read_u32().map_err(crate::Error::from)?;
-                        debug!("handler.tcpip_forward {:?} {:?}", address, port);
+            msg::GLOBAL_REQUEST => {
+                let req_type = map_err!(String::decode(r))?;
+                self.common.wants_reply = map_err!(u8::decode(r))? != 0;
+                match req_type.as_str() {
+                    "tcpip-forward" => {
+                        let address = map_err!(String::decode(r))?;
+                        let port = map_err!(u32::decode(r))?;
+                        map_err!(ensure_end(r))?;
+                        debug!("handler.tcpip_forward {address:?} {port:?}");
                         let mut returned_port = port;
                         let result = handler
-                            .tcpip_forward(address, &mut returned_port, self)
+                            .tcpip_forward(&address, &mut returned_port, self)
                             .await?;
-                        if let Some(ref mut enc) = self.common.encrypted {
-                            if result {
+                        if result {
+                            if self.common.wants_reply
+                                && let Some(ref mut enc) = self.common.encrypted
+                            {
+                                self.common.wants_reply = false;
                                 push_packet!(enc.write, {
                                     enc.write.push(msg::REQUEST_SUCCESS);
-                                    if self.common.wants_reply && port == 0 && returned_port != 0 {
-                                        enc.write.push_u32_be(returned_port);
+                                    if port == 0 && returned_port != 0 {
+                                        map_err!(returned_port.encode(&mut enc.write))?;
                                     }
                                 })
-                            } else {
-                                push_packet!(enc.write, enc.write.push(msg::REQUEST_FAILURE))
                             }
+                        } else {
+                            self.request_failure();
                         }
                         Ok(())
                     }
-                    b"cancel-tcpip-forward" => {
-                        let address =
-                            std::str::from_utf8(r.read_string().map_err(crate::Error::from)?)
-                                .map_err(crate::Error::from)?;
-                        let port = r.read_u32().map_err(crate::Error::from)?;
-                        debug!("handler.cancel_tcpip_forward {:?} {:?}", address, port);
-                        let result = handler.cancel_tcpip_forward(address, port, self).await?;
-                        if let Some(ref mut enc) = self.common.encrypted {
-                            if result {
-                                push_packet!(enc.write, enc.write.push(msg::REQUEST_SUCCESS))
-                            } else {
-                                push_packet!(enc.write, enc.write.push(msg::REQUEST_FAILURE))
-                            }
+                    "cancel-tcpip-forward" => {
+                        let address = map_err!(String::decode(r))?;
+                        let port = map_err!(u32::decode(r))?;
+                        map_err!(ensure_end(r))?;
+                        debug!("handler.cancel_tcpip_forward {address:?} {port:?}");
+                        let result = handler.cancel_tcpip_forward(&address, port, self).await?;
+                        if result {
+                            self.request_success();
+                        } else {
+                            self.request_failure();
+                        }
+                        Ok(())
+                    }
+                    "streamlocal-forward@openssh.com" => {
+                        let server_socket_path = map_err!(String::decode(r))?;
+                        map_err!(ensure_end(r))?;
+                        debug!("handler.streamlocal_forward {server_socket_path:?}");
+                        let result = handler
+                            .streamlocal_forward(&server_socket_path, self)
+                            .await?;
+                        if result {
+                            self.request_success();
+                        } else {
+                            self.request_failure();
+                        }
+                        Ok(())
+                    }
+                    "cancel-streamlocal-forward@openssh.com" => {
+                        let socket_path = map_err!(String::decode(r))?;
+                        map_err!(ensure_end(r))?;
+                        debug!("handler.cancel_streamlocal_forward {socket_path:?}");
+                        let result = handler
+                            .cancel_streamlocal_forward(&socket_path, self)
+                            .await?;
+                        if result {
+                            self.request_success();
+                        } else {
+                            self.request_failure();
                         }
                         Ok(())
                     }
                     _ => {
-                        if let Some(ref mut enc) = self.common.encrypted {
-                            push_packet!(enc.write, {
-                                enc.write.push(msg::REQUEST_FAILURE);
-                            });
-                        }
+                        self.request_failure();
                         Ok(())
                     }
                 }
             }
-            Some(&msg::CHANNEL_OPEN_FAILURE) => {
+            msg::CHANNEL_OPEN_FAILURE => {
                 debug!("channel_open_failure");
-                let mut buf_pos = buf.reader(1);
-                let channel_num = ChannelId(buf_pos.read_u32().map_err(crate::Error::from)?);
-                let reason =
-                    ChannelOpenFailure::from_u32(buf_pos.read_u32().map_err(crate::Error::from)?)
-                        .unwrap_or(ChannelOpenFailure::Unknown);
-                let description =
-                    std::str::from_utf8(buf_pos.read_string().map_err(crate::Error::from)?)
-                        .map_err(crate::Error::from)?;
-                let language_tag =
-                    std::str::from_utf8(buf_pos.read_string().map_err(crate::Error::from)?)
-                        .map_err(crate::Error::from)?;
+                let channel_num = map_err!(ChannelId::decode(r))?;
+                let reason = ChannelOpenFailure::from_u32(map_err!(u32::decode(r))?)
+                    .unwrap_or(ChannelOpenFailure::AdministrativelyProhibited);
+                let description = map_err!(String::decode(r))?;
+                let language_tag = map_err!(String::decode(r))?;
+                map_err!(ensure_end(r))?;
 
                 trace!("Channel open failure description: {description}");
                 trace!("Channel open failure language tag: {language_tag}");
 
+                if !self.common.is_pending_channel_open(channel_num) {
+                    return Ok(());
+                }
                 if let Some(ref mut enc) = self.common.encrypted {
                     enc.channels.remove(&channel_num);
                 }
@@ -1057,25 +2099,39 @@ impl Session {
                 if let Some(channel_sender) = self.channels.remove(&channel_num) {
                     channel_sender
                         .send(ChannelMsg::OpenFailure(reason))
+                        .await
                         .map_err(|_| crate::Error::SendError)?;
                 }
 
                 Ok(())
             }
-            Some(&msg::REQUEST_SUCCESS) => {
+            msg::REQUEST_SUCCESS => {
                 trace!("Global Request Success");
                 match self.open_global_requests.pop_front() {
                     Some(GlobalRequestResponse::Keepalive) => {
+                        map_err!(ensure_end(r))?;
                         // ignore keepalives
                     }
+                    Some(GlobalRequestResponse::Ping(return_channel)) => {
+                        map_err!(ensure_end(r))?;
+                        let _ = return_channel.send(());
+                    }
                     Some(GlobalRequestResponse::TcpIpForward(return_channel)) => {
-                        let result = if buf.len() == 1 {
+                        let result = if r.is_finished() {
                             // If a specific port was requested, the reply has no data
                             Some(0)
                         } else {
-                            let mut r = buf.reader(1);
-                            match r.read_u32() {
-                                Ok(port) => Some(port),
+                            match u32::decode(r) {
+                                Ok(port) => {
+                                    if let Err(e) = ensure_end(r) {
+                                        error!(
+                                            "Error parsing port for TcpIpForward request: {e:?}"
+                                        );
+                                        None
+                                    } else {
+                                        Some(port)
+                                    }
+                                }
                                 Err(e) => {
                                     error!("Error parsing port for TcpIpForward request: {e:?}");
                                     None
@@ -1085,19 +2141,24 @@ impl Session {
                         let _ = return_channel.send(result);
                     }
                     Some(GlobalRequestResponse::CancelTcpIpForward(return_channel)) => {
+                        map_err!(ensure_end(r))?;
                         let _ = return_channel.send(true);
                     }
-                    None => {
+                    _ => {
                         error!("Received global request failure for unknown request!")
                     }
                 }
                 Ok(())
             }
-            Some(&msg::REQUEST_FAILURE) => {
+            msg::REQUEST_FAILURE => {
                 trace!("global request failure");
+                map_err!(ensure_end(r))?;
                 match self.open_global_requests.pop_front() {
                     Some(GlobalRequestResponse::Keepalive) => {
                         // ignore keepalives
+                    }
+                    Some(GlobalRequestResponse::Ping(return_channel)) => {
+                        let _ = return_channel.send(());
                     }
                     Some(GlobalRequestResponse::TcpIpForward(return_channel)) => {
                         let _ = return_channel.send(None);
@@ -1105,32 +2166,45 @@ impl Session {
                     Some(GlobalRequestResponse::CancelTcpIpForward(return_channel)) => {
                         let _ = return_channel.send(false);
                     }
-                    None => {
+                    _ => {
                         error!("Received global request failure for unknown request!")
                     }
                 }
                 Ok(())
             }
             m => {
-                debug!("unknown message received: {:?}", m);
+                debug!("unknown message received: {m:?}");
                 Ok(())
             }
         }
     }
 
-    async fn server_handle_channel_open<H: Handler + Send>(
+    async fn server_handle_channel_open<H: Handler + Send, R: Reader>(
         &mut self,
         handler: &mut H,
-        buf: &[u8],
-    ) -> Result<bool, H::Error> {
-        let mut r = buf.reader(1);
-        let msg = OpenChannelMessage::parse(&mut r)?;
+        r: &mut Decoder<R>,
+    ) -> Result<(), H::Error> {
+        let msg = OpenChannelMessage::parse(r)?;
 
         let sender_channel = if let Some(ref mut enc) = self.common.encrypted {
+            // Nothing is allocated or queued for a refused open
+            if enc.channels.len() + self.pending_channel_opens >= self.common.config.max_channels {
+                debug!("channel limit reached, refusing channel open");
+                let reason = ChannelOpenFailure::ResourceShortage;
+                push_packet!(enc.write, {
+                    map_err!(msg::CHANNEL_OPEN_FAILURE.encode(&mut enc.write))?;
+                    map_err!(msg.recipient_channel.encode(&mut enc.write))?;
+                    map_err!(reason.code().encode(&mut enc.write))?;
+                    map_err!(reason.description().encode(&mut enc.write))?;
+                    map_err!("en".encode(&mut enc.write))?;
+                });
+                return Ok(());
+            }
             enc.new_channel_id()
         } else {
             unreachable!()
         };
+        self.pending_channel_opens += 1;
         let channel_params = ChannelParams {
             recipient_channel: msg.recipient_channel,
 
@@ -1139,77 +2213,90 @@ impl Session {
 
             recipient_window_size: msg.recipient_window_size,
             sender_window_size: self.common.config.window_size,
+            unread: 0,
             recipient_maximum_packet_size: msg.recipient_maximum_packet_size,
             sender_maximum_packet_size: self.common.config.maximum_packet_size,
             confirmed: true,
             wants_reply: false,
+            session: matches!(msg.typ, ChannelType::Session),
             pending_data: std::collections::VecDeque::new(),
             pending_eof: false,
             pending_close: false,
         };
 
-        let (channel, reference) = Channel::new(
+        let (channel, channel_ref) = Channel::new(
             sender_channel,
             self.sender.sender.clone(),
             channel_params.recipient_maximum_packet_size,
             channel_params.recipient_window_size,
+            self.common.config.channel_buffer_size,
+            self.sender.reads.clone(),
+        );
+
+        let pending = PendingChannelOpen {
+            recipient_channel: msg.recipient_channel,
+            sender_channel,
+            window_size: self.common.config.window_size,
+            packet_size: self.common.config.maximum_packet_size,
+            channel_ref,
+            channel_params,
+        };
+        let reply = ChannelOpenHandle::new(
+            self.sender.priority_sender.clone(),
+            pending,
+            |pending, result| Msg::ChannelOpenReply { pending, result },
         );
 
         match &msg.typ {
-            ChannelType::Session => {
-                let mut result = handler.channel_open_session(channel, self).await;
-                if let Ok(allowed) = &mut result {
-                    self.channels.insert(sender_channel, reference);
-                    self.finalize_channel_open(&msg, channel_params, *allowed);
-                }
-                result
-            }
+            ChannelType::Session => handler.channel_open_session(channel, reply, self).await,
             ChannelType::X11 {
                 originator_address,
                 originator_port,
             } => {
-                let mut result = handler
-                    .channel_open_x11(channel, originator_address, *originator_port, self)
-                    .await;
-                if let Ok(allowed) = &mut result {
-                    self.channels.insert(sender_channel, reference);
-                    self.finalize_channel_open(&msg, channel_params, *allowed);
-                }
-                result
+                handler
+                    .channel_open_x11(channel, originator_address, *originator_port, reply, self)
+                    .await
             }
             ChannelType::DirectTcpip(d) => {
-                let mut result = handler
+                handler
                     .channel_open_direct_tcpip(
                         channel,
                         &d.host_to_connect,
                         d.port_to_connect,
                         &d.originator_address,
                         d.originator_port,
+                        reply,
                         self,
                     )
-                    .await;
-                if let Ok(allowed) = &mut result {
-                    self.channels.insert(sender_channel, reference);
-                    self.finalize_channel_open(&msg, channel_params, *allowed);
-                }
-                result
+                    .await
             }
             ChannelType::ForwardedTcpIp(d) => {
-                let mut result = handler
+                handler
                     .channel_open_forwarded_tcpip(
                         channel,
                         &d.host_to_connect,
                         d.port_to_connect,
                         &d.originator_address,
                         d.originator_port,
+                        reply,
                         self,
                     )
-                    .await;
-                if let Ok(allowed) = &mut result {
-                    self.channels.insert(sender_channel, reference);
-                    self.finalize_channel_open(&msg, channel_params, *allowed);
+                    .await
+            }
+            ChannelType::DirectStreamLocal(d) => {
+                handler
+                    .channel_open_direct_streamlocal(channel, &d.socket_path, reply, self)
+                    .await
+            }
+            ChannelType::ForwardedStreamLocal(_) => {
+                if let Some(ref mut enc) = self.common.encrypted {
+                    msg.fail(
+                        &mut enc.write,
+                        msg::SSH_OPEN_ADMINISTRATIVELY_PROHIBITED,
+                        b"Unsupported channel type",
+                    )?;
                 }
-                result
+                Ok(())
             }
             ChannelType::AgentForward => {
                 if let Some(ref mut enc) = self.common.encrypted {
@@ -1217,41 +2304,16 @@ impl Session {
                         &mut enc.write,
                         msg::SSH_OPEN_ADMINISTRATIVELY_PROHIBITED,
                         b"Unsupported channel type",
-                    );
+                    )?;
                 }
-                Ok(false)
+                Ok(())
             }
             ChannelType::Unknown { typ } => {
-                debug!("unknown channel type: {}", String::from_utf8_lossy(typ));
+                debug!("unknown channel type: {typ}");
                 if let Some(ref mut enc) = self.common.encrypted {
-                    msg.unknown_type(&mut enc.write);
+                    msg.unknown_type(&mut enc.write)?;
                 }
-                Ok(false)
-            }
-        }
-    }
-
-    fn finalize_channel_open(
-        &mut self,
-        open: &OpenChannelMessage,
-        channel: ChannelParams,
-        allowed: bool,
-    ) {
-        if let Some(ref mut enc) = self.common.encrypted {
-            if allowed {
-                open.confirm(
-                    &mut enc.write,
-                    channel.sender_channel.0,
-                    channel.sender_window_size,
-                    channel.sender_maximum_packet_size,
-                );
-                enc.channels.insert(channel.sender_channel, channel);
-            } else {
-                open.fail(
-                    &mut enc.write,
-                    SSH_OPEN_ADMINISTRATIVELY_PROHIBITED,
-                    b"Rejected",
-                );
+                Ok(())
             }
         }
     }
