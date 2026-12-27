@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- **Ctrl+C and Ctrl+V copy and paste in every terminal** — Ctrl+C copies when text is selected and interrupts when it isn't, Ctrl+Shift+C always copies, and Ctrl+V pastes. They work in shells, over SSH, and in programs like Claude Code, Codex, OpenCode, vim and tmux, whether or not Copy on Select is on. macOS keeps Cmd+C and Cmd+V.
+- **Programs can copy to your clipboard (OSC 52)** — including over SSH, with a "Copied" message each time. They cannot read it.
+
+### Fixed
+- **Selected text stays selected in programs that use the mouse** — in Claude Code, Codex and OpenCode the selection vanished as soon as the mouse moved, and the first drag after switching back to the window often selected nothing.
+- **Selecting the same text twice copies it twice** — the second time was ignored.
+
 ## [1.11.0] - 2026-12-25
 
 ### Added

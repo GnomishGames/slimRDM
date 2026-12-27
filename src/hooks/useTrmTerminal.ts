@@ -4,16 +4,16 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { UnlistenFn, listen } from "@tauri-apps/api/event";
-import { trm, clipboard } from "../utils/tauri";
+import { trm } from "../utils/tauri";
 import { getTheme } from "../utils/terminalThemes";
 import { createLinkHandler } from "../utils/linkHandler";
 import { registerPathLinks } from "../utils/pathLinks";
 import { attachForceSelection } from "../utils/forceSelectionMouse";
+import { attachClipboard } from "../utils/terminalClipboard";
 import { markRemoteClose, persistScrollback, replayScrollback } from "../utils/sessionPersistence";
 import { resumeCommands } from "../utils/claudeResume";
 import { useAppStore } from "../store/appStore";
 import { useSettingsStore } from "../store/settingsStore";
-import { useToastStore } from "../store/toastStore";
 import { ClaudeConversation, Connection } from "../types";
 
 interface UseTrmTerminalOptions {
@@ -76,19 +76,14 @@ export function useTrmTerminal({ sessionId, connection, restored, claude, contai
     fitAddonRef.current = fitAddon;
 
     const detachForceSelection = attachForceSelection(containerRef.current, term);
+    const detachClipboard = attachClipboard(term, {
+      psReadLine: navigator.userAgent.includes("Windows")
+        && /^$|(?:powershell|pwsh)\.exe$/i.test(connection.shellPath ?? ""),
+    });
     const stopPersisting = persistScrollback(term, sessionId);
 
     term.onData((data) => { trm.sendInput(sessionId, data); });
     term.onResize(({ cols, rows }) => { trm.resize(sessionId, cols, rows); });
-    term.onSelectionChange(() => {
-      if (!useSettingsStore.getState().behavior.copyOnSelect) return;
-      const sel = term.getSelection();
-      if (sel) {
-        clipboard.setSystem(sel)
-          .then(() => useToastStore.getState().show("Copied"))
-          .catch(() => {});
-      }
-    });
 
     listenersRef.current = [
       listen<{ sessionId: string; data: string }>("trm-output", (event) => {
@@ -123,6 +118,7 @@ export function useTrmTerminal({ sessionId, connection, restored, claude, contai
       listenersRef.current.forEach((p) => p.then((fn) => fn()));
       resizeObserver.disconnect();
       detachForceSelection();
+      detachClipboard();
       stopPersisting();
       trm.disconnect(sessionId);
       term.dispose();

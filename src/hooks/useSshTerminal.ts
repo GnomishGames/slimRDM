@@ -4,15 +4,15 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { UnlistenFn, listen } from "@tauri-apps/api/event";
-import { ssh, clipboard } from "../utils/tauri";
+import { ssh } from "../utils/tauri";
 import { getTheme } from "../utils/terminalThemes";
 import { createLinkHandler } from "../utils/linkHandler";
 import { registerPathLinks } from "../utils/pathLinks";
 import { attachForceSelection } from "../utils/forceSelectionMouse";
+import { attachClipboard } from "../utils/terminalClipboard";
 import { markRemoteClose, persistScrollback, replayScrollback } from "../utils/sessionPersistence";
 import { useAppStore } from "../store/appStore";
 import { useSettingsStore } from "../store/settingsStore";
-import { useToastStore } from "../store/toastStore";
 import { Connection, SessionLogParams } from "../types";
 
 type ResolvedCreds = {
@@ -152,19 +152,11 @@ export function useSshTerminal({ sessionId, connection, restored, containerRef }
     fitAddonRef.current = fitAddon;
 
     const detachForceSelection = attachForceSelection(containerRef.current, term);
+    const detachClipboard = attachClipboard(term);
     const stopPersisting = persistScrollback(term, sessionId);
 
     term.onData((data) => { ssh.sendInput(sessionId, data); });
     term.onResize(({ cols, rows }) => { ssh.resize(sessionId, cols, rows); });
-    term.onSelectionChange(() => {
-      if (!useSettingsStore.getState().behavior.copyOnSelect) return;
-      const sel = term.getSelection();
-      if (sel) {
-        clipboard.setSystem(sel)
-          .then(() => useToastStore.getState().show("Copied"))
-          .catch(() => {});
-      }
-    });
 
     listenersRef.current = [
       listen<{ sessionId: string; data: string }>("ssh-output", (event) => {
@@ -199,6 +191,7 @@ export function useSshTerminal({ sessionId, connection, restored, containerRef }
       listenersRef.current.forEach((p) => p.then((fn) => fn()));
       resizeObserver.disconnect();
       detachForceSelection();
+      detachClipboard();
       stopPersisting();
       ssh.disconnect(sessionId);
       term.dispose();
