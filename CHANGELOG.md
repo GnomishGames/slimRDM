@@ -9,6 +9,7 @@
 ### Fixed
 - **Selected text stays selected in programs that use the mouse** — in Claude Code, Codex and OpenCode the selection vanished as soon as the mouse moved, and the first drag after switching back to the window often selected nothing.
 - **Selecting the same text twice copies it twice** — the second time was ignored.
+- **Clicking a web link no longer writes over the program on screen** — it shows the same "Copied" message as every other copy.
 
 ## [1.11.0] - 2026-12-25
 

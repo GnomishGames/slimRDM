@@ -6,10 +6,9 @@ import { WebglAddon } from "@xterm/addon-webgl";
 import { UnlistenFn, listen } from "@tauri-apps/api/event";
 import { ssh } from "../utils/tauri";
 import { getTheme } from "../utils/terminalThemes";
-import { createLinkHandler } from "../utils/linkHandler";
 import { registerPathLinks } from "../utils/pathLinks";
 import { attachForceSelection } from "../utils/forceSelectionMouse";
-import { attachClipboard } from "../utils/terminalClipboard";
+import { attachClipboard, copyText } from "../utils/terminalClipboard";
 import { markRemoteClose, persistScrollback, replayScrollback } from "../utils/sessionPersistence";
 import { useAppStore } from "../store/appStore";
 import { useSettingsStore } from "../store/settingsStore";
@@ -127,7 +126,7 @@ export function useSshTerminal({ sessionId, connection, restored, containerRef }
 
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
-    term.loadAddon(new WebLinksAddon(createLinkHandler(term)));
+    term.loadAddon(new WebLinksAddon((_event, uri) => copyText(uri)));
     registerPathLinks(term);
     term.open(containerRef.current);
 
