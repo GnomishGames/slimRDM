@@ -87,6 +87,16 @@ the same tailnet as before: a client that is still starting or signed in to anot
 account otherwise looks like every device was deleted. Deleting or moving a synced
 connection must go through `ignore_device`, or the next sync puts it back.
 
+**Terminal copy and paste** — `src/utils/terminalClipboard.ts` owns all of it, and
+`src/utils/forceSelectionMouse.ts` keeps the selection alive long enough to copy. Test
+with Copy on Select **off**: a saved setting beats the default, and it hides every other
+way copying can be broken. xterm drops the selection on each mouse report it sends and
+each mouse mode it is told to set, even one already on; Claude Code, Codex and OpenCode
+report all movement, and Claude Code and OpenCode repeat their modes when input follows
+a pause. Ctrl+V must not simply paste: at a local PowerShell prompt several lines would
+run as they arrive, so those go to PSReadLine as `^V`. Never answer an OSC 52 read (`?`),
+which would hand the clipboard to a remote host.
+
 **Credential storage** — passwords go in OS keyring under `host:port:username`, not in `slimrdm.json`. Connection record stores a `credentialRef` string. Changing the library or its version must keep the
 names existing entries are stored under, or every saved password looks missing:
 `<ref>.slimrdm` on Windows, and `service`/`username`/`target=default` in the default

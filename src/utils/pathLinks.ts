@@ -1,6 +1,5 @@
 import type { IBufferCell, IBuffer, ILink, Terminal } from "@xterm/xterm";
-import { clipboard } from "./tauri";
-import { useToastStore } from "../store/toastStore";
+import { copyText } from "./terminalClipboard";
 
 // WebLinksAddon only accepts what `new URL()` round-trips, which rules out file
 // paths, so they get a link provider of their own.
@@ -49,11 +48,7 @@ export function registerPathLinks(term: Terminal) {
       const links = findPaths(text).map(({ index, path }): ILink => ({
         text: path,
         range: { start: cells[index], end: cells[index + path.length - 1] },
-        activate: () => {
-          clipboard.setSystem(path)
-            .then(() => useToastStore.getState().show("Copied"))
-            .catch(() => {});
-        },
+        activate: () => copyText(path),
       }));
       callback(links.filter((l) => l.range.start.y <= y && l.range.end.y >= y));
     },
