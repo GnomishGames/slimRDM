@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Security
+- **zbus is gone** — a D-Bus message with an unknown header field could cut the Linux app off from D-Bus ([RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724)). Saved passwords are now read and written without it, and stay where they were.
+
+### Removed
+- **Notification plugin** — nothing in the app used it.
+
 ## [1.11.0] - 2026-12-25
 
 ### Added

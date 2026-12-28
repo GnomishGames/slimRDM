@@ -23,7 +23,6 @@ tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-shell = "2"
 tauri-plugin-store = "2"
 tauri-plugin-dialog = "2"
-tauri-plugin-notification = "2"
 tauri-plugin-window-state = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -31,7 +30,6 @@ tokio = { version = "1", features = ["full"] }
 uuid = { version = "1", features = ["v4"] }
 anyhow = "1"
 thiserror = "1"
-keyring = "2"
 base64 = "0.22"
 sha2 = "0.10"
 minisign-verify = "0.2.5"
@@ -64,13 +62,19 @@ arboard = "3"
 # Local terminal (TRM)
 portable-pty = "0.8"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Build libdbus without requiring a system development package.
+dbus = { version = "0.9", features = ["vendored"] }
+dbus-secret-service-keyring-store = { version = "1.1", features = ["crypto-rust"] }
+keyring-core = "1.1"
+
 # Legacy-TLS fallback for pre-2012 RDP servers (see commands/legacy_tls.rs).
 # OpenSSL is already linked on Linux through reqwest's native-tls backend.
-[target.'cfg(target_os = "linux")'.dependencies]
 openssl = "0.10"
 tokio-openssl = "0.6"
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
+keyring = { version = "3.6.3", features = ["windows-native", "apple-native"] }
 tokio-native-tls = "0.3"
 
 [features]
