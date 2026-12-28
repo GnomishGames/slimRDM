@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [1.12.0] - 2026-12-27
 
 ### Added
 - **Ctrl+C and Ctrl+V copy and paste in every terminal** — Ctrl+C copies when text is selected and interrupts when it isn't, Ctrl+Shift+C always copies, and Ctrl+V pastes. They work in shells, over SSH, and in programs like Claude Code, Codex, OpenCode, vim and tmux, whether or not Copy on Select is on. macOS keeps Cmd+C and Cmd+V.
