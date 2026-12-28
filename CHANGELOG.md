@@ -11,6 +11,12 @@
 - **Selecting the same text twice copies it twice** — the second time was ignored.
 - **Clicking a web link no longer writes over the program on screen** — it shows the same "Copied" message as every other copy.
 
+### Security
+- **zbus is gone** — a D-Bus message with an unknown header field could cut the Linux app off from D-Bus ([RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724)). Saved passwords are now read and written without it, and stay where they were.
+
+### Removed
+- **Notification plugin** — nothing in the app used it.
+
 ## [1.11.0] - 2026-12-25
 
 ### Added

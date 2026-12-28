@@ -97,4 +97,8 @@ a pause. Ctrl+V must not simply paste: at a local PowerShell prompt several line
 run as they arrive, so those go to PSReadLine as `^V`. Never answer an OSC 52 read (`?`),
 which would hand the clipboard to a remote host.
 
-**Credential storage** — passwords go in OS keyring under `host:port:username`, not in `slimrdm.json`. Connection record stores a `credentialRef` string.
+**Credential storage** — passwords go in OS keyring under `host:port:username`, not in `slimrdm.json`. Connection record stores a `credentialRef` string. Changing the library or its version must keep the
+names existing entries are stored under, or every saved password looks missing:
+`<ref>.slimrdm` on Windows, and `service`/`username`/`target=default` in the default
+collection on Linux. keyring 3 needs its platform features (`windows-native`,
+`apple-native`); without them it compiles and silently keeps passwords in memory only.
