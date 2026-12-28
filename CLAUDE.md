@@ -87,4 +87,8 @@ the same tailnet as before: a client that is still starting or signed in to anot
 account otherwise looks like every device was deleted. Deleting or moving a synced
 connection must go through `ignore_device`, or the next sync puts it back.
 
-**Credential storage** — passwords go in OS keyring under `host:port:username`, not in `slimrdm.json`. Connection record stores a `credentialRef` string.
+**Credential storage** — passwords go in OS keyring under `host:port:username`, not in `slimrdm.json`. Connection record stores a `credentialRef` string. Changing the library or its version must keep the
+names existing entries are stored under, or every saved password looks missing:
+`<ref>.slimrdm` on Windows, and `service`/`username`/`target=default` in the default
+collection on Linux. keyring 3 needs its platform features (`windows-native`,
+`apple-native`); without them it compiles and silently keeps passwords in memory only.
