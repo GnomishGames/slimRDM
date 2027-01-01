@@ -489,7 +489,7 @@ function ConnectionItem({
               className={clsx("conn-online-dot", online && "conn-online-dot--on")}
               role="img"
               aria-label={online ? "Online in Tailscale" : "Offline in Tailscale"}
-              title={online ? "Online in Tailscale" : "Offline in Tailscale"}
+              title={online ? `Online in Tailscale. This doesn't check ${isRdp ? "RDP" : "SSH"}` : "Offline in Tailscale"}
             />
           )}
         </button>

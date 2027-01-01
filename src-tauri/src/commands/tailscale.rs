@@ -2,10 +2,12 @@
 //! the local Tailscale client.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::connections::{load_store, save_store};
@@ -56,6 +58,8 @@ struct Peer {
     tags: Option<Vec<String>>,
     #[serde(default)]
     online: bool,
+    #[serde(default)]
+    last_seen: String,
 }
 
 #[derive(Debug, Clone)]
@@ -451,6 +455,69 @@ fn linked_address(store: &AppStore, tailnet: &Tailnet, host: &str) -> Option<Str
     device.ips.first().cloned()
 }
 
+/// Adds to `error` what Tailscale knows about why `host` could not be reached,
+/// if that is the tailnet address of a device in a synced group.
+pub(crate) async fn explain(app: &tauri::AppHandle, host: &str, error: String) -> String {
+    let Ok(store) = load_store(app) else { return error };
+    let Some(link) = links_to(&store, host).find(|l| is_tailnet_host(host, l)) else { return error };
+    let reason = match read_status().await {
+        Ok(None) => Some("Tailscale isn't installed on this computer".to_string()),
+        Ok(Some(status)) => unreachable_reason(&status, link, Utc::now()),
+        Err(_) => None,
+    };
+    match reason {
+        Some(reason) => format!("{error}. {reason}"),
+        None => error,
+    }
+}
+
+/// A linked connection may have been pointed at a LAN address since, and
+/// Tailscale has no bearing on that.
+fn is_tailnet_host(host: &str, link: &TailscaleLink) -> bool {
+    let host = host.trim_end_matches('.').to_lowercase();
+    match host.parse() {
+        Ok(IpAddr::V4(ip)) => matches!(ip.octets(), [100, 64..=127, ..]),
+        Ok(IpAddr::V6(ip)) => matches!(ip.segments(), [0xfd7a, 0x115c, 0xa1e0, ..]),
+        Err(_) => !host.contains('.') || host.ends_with(&format!(".{}", link.tailnet)),
+    }
+}
+
+fn unreachable_reason(status: &Status, link: &TailscaleLink, now: DateTime<Utc>) -> Option<String> {
+    match status.backend_state.as_str() {
+        "Running" => {}
+        "Starting" => return Some("Tailscale is still starting".into()),
+        "NeedsLogin" => return Some("Tailscale is signed out on this computer".into()),
+        _ => return Some("Tailscale is stopped on this computer".into()),
+    }
+    let (theirs, ours) = (&link.tailnet, &status.magic_dns_suffix);
+    if theirs != ours {
+        return Some(format!("This device is on the Tailscale network {theirs}, but this computer is on {ours}"));
+    }
+    // No peers at all means they have not loaded yet.
+    let peers = status.peer.as_ref().filter(|p| !p.is_empty())?;
+    let Some(peer) = peers.values().find(|p| p.id == link.node_id) else {
+        return Some(format!("This device is no longer on the Tailscale network {theirs}"));
+    };
+    if peer.online {
+        return None;
+    }
+    let seen = DateTime::parse_from_rfc3339(&peer.last_seen).ok().filter(|t| t.timestamp() > 0);
+    Some(match seen {
+        Some(seen) => format!("This device is offline in Tailscale, last seen {}", ago(now.signed_duration_since(seen))),
+        None => "This device is offline in Tailscale".into(),
+    })
+}
+
+fn ago(elapsed: chrono::Duration) -> String {
+    let (n, unit) = match elapsed.num_minutes() {
+        ..1 => return "just now".into(),
+        m @ 1..60 => (m, "minute"),
+        m @ 60..1440 => (m / 60, "hour"),
+        m => (m / 1440, "day"),
+    };
+    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -699,6 +766,50 @@ mod tests {
         assert_eq!(labels(&s), ["desk", "web"]);
         assert!(s.connections.iter().all(|c| c.tailscale.as_ref().unwrap().tailnet == "yak-bebop.ts.net"));
         assert!(!apply(&mut s, &named));
+    }
+
+    fn link(node_id: &str) -> TailscaleLink {
+        TailscaleLink { node_id: node_id.into(), tailnet: "tail1.ts.net".into(), synced: None, edited: false }
+    }
+
+    #[test]
+    fn says_why_a_device_cannot_be_reached() {
+        let now = "2026-12-20T12:00:00Z".parse().unwrap();
+        let reason = |node: &str, change: &dyn Fn(&mut Status)| {
+            let mut status: Status = serde_json::from_str(STATUS).unwrap();
+            change(&mut status);
+            unreachable_reason(&status, &link(node), now)
+        };
+        let seen = |at: &'static str| {
+            move |s: &mut Status| s.peer.as_mut().unwrap().get_mut("k2").unwrap().last_seen = at.into()
+        };
+
+        // Online, so Tailscale is not the problem.
+        assert_eq!(reason("n1", &|_| {}), None);
+        assert_eq!(reason("gone", &|s| s.peer = None), None);
+
+        for (node, change, expected) in [
+            ("n2", &seen("2026-12-14T05:15:14.1Z") as &dyn Fn(&mut Status), "This device is offline in Tailscale, last seen 6 days ago"),
+            ("n2", &seen("2026-12-20T10:59:00Z"), "This device is offline in Tailscale, last seen 1 hour ago"),
+            ("n2", &seen("0001-01-01T00:00:00Z"), "This device is offline in Tailscale"),
+            ("n1", &|s| s.backend_state = "Stopped".into(), "Tailscale is stopped on this computer"),
+            ("n1", &|s| s.backend_state = "NeedsLogin".into(), "Tailscale is signed out on this computer"),
+            ("n1", &|s| s.magic_dns_suffix = "shop.internal".into(),
+                "This device is on the Tailscale network tail1.ts.net, but this computer is on shop.internal"),
+            ("gone", &|_| {}, "This device is no longer on the Tailscale network tail1.ts.net"),
+        ] {
+            assert_eq!(reason(node, change).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn tailscale_is_not_blamed_for_other_addresses() {
+        for host in ["100.64.0.1", "100.127.0.1", "fd7a:115c:a1e0::1", "web", "WEB.tail1.ts.net."] {
+            assert!(is_tailnet_host(host, &link("n1")), "{host}");
+        }
+        for host in ["192.168.1.10", "100.128.0.1", "fe80::1", "web.lan", "web.tail2.ts.net"] {
+            assert!(!is_tailnet_host(host, &link("n1")), "{host}");
+        }
     }
 
     /// A store where the user's own connection to `host` was linked to device n1.

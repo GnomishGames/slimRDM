@@ -439,18 +439,22 @@ async fn run_ssh_session(
     } else {
         let dial = crate::commands::tailscale::dial_host(app, &params.host, params.port).await;
         let addr = format!("{}:{}", dial, params.port);
-        if let Some(secs) = params.connect_timeout.filter(|&s| s > 0) {
+        let result = if let Some(secs) = params.connect_timeout.filter(|&s| s > 0) {
             tokio::time::timeout(
                 std::time::Duration::from_secs(secs.into()),
                 client::connect(config, addr, handler),
             )
             .await
-            .map_err(|_| format!("Connection timed out after {}s", secs))?
-            .map_err(|e| format!("Connection failed: {e}"))
+            .map_err(|_| format!("Connection timed out after {}s", secs))
+            .and_then(|r| r.map_err(|e| format!("Connection failed: {e}")))
         } else {
             client::connect(config, addr, handler)
                 .await
                 .map_err(|e| format!("Connection failed: {e}"))
+        };
+        match result {
+            Err(e) => Err(crate::commands::tailscale::explain(app, &params.host, e).await),
+            connected => connected,
         }
     };
 

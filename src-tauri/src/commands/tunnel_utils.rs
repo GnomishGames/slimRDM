@@ -51,13 +51,19 @@ pub async fn open_jump_channel(
     config.preferred = crate::commands::ssh::preferred(false);
     let config = Arc::new(config);
     let dial = crate::commands::tailscale::dial_host(app, &params.host, params.port).await;
-    let mut session = client::connect(
+    let connected = client::connect(
         config,
         format!("{}:{}", dial, params.port),
         JumpHostHandler { host: params.host.clone() },
     )
-    .await
-    .map_err(|e| format!("Jump host connect failed: {e}"))?;
+    .await;
+    let mut session = match connected {
+        Ok(session) => session,
+        Err(e) => {
+            let message = format!("Jump host connect failed: {e}");
+            return Err(crate::commands::tailscale::explain(app, &params.host, message).await);
+        }
+    };
 
     let authenticated = match &params.auth_type {
         AuthType::Password => {

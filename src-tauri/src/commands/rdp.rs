@@ -264,9 +264,13 @@ async fn connect_attempt(
         run_rdp_inner(app, params, input_rx, password, stream, client_addr, tls).await
     } else {
         let dial = crate::commands::tailscale::dial_host(app, &params.host, params.port).await;
-        let tcp = TcpStream::connect(format!("{}:{}", dial, params.port))
-            .await
-            .map_err(|e| format!("TCP connect failed: {e}"))?;
+        let tcp = match TcpStream::connect(format!("{}:{}", dial, params.port)).await {
+            Ok(tcp) => tcp,
+            Err(e) => {
+                let message = format!("TCP connect failed: {e}");
+                return Err(crate::commands::tailscale::explain(app, &params.host, message).await.into());
+            }
+        };
         let client_addr = tcp.local_addr().map_err(|e| e.to_string())?;
         run_rdp_inner(app, params, input_rx, password, tcp, client_addr, tls).await
     }

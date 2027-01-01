@@ -252,7 +252,8 @@ html, body, #root {
   flex-shrink: 0;
   margin-left: auto;
 }
-.conn-online-dot--on { background: var(--green); border-color: var(--green); }
+/* Not green: that means connected, and this device may still refuse a login. */
+.conn-online-dot--on { background: var(--accent); border-color: var(--accent); }
 
 .conn-label {
   font-size: 12px;
