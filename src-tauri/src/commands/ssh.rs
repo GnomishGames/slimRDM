@@ -420,7 +420,7 @@ async fn run_ssh_session(
     ));
 
     let connect_result = if let Some(ref jump) = params.jump_host_params {
-        let stream = open_jump_channel(jump, &params.host, params.port)
+        let stream = open_jump_channel(app, jump, &params.host, params.port)
             .await
             .map_err(|e| format!("Jump host error: {e}"))?;
         if let Some(secs) = params.connect_timeout.filter(|&s| s > 0) {
@@ -437,7 +437,8 @@ async fn run_ssh_session(
                 .map_err(|e| format!("Connection failed: {e}"))
         }
     } else {
-        let addr = format!("{}:{}", params.host, params.port);
+        let dial = crate::commands::tailscale::dial_host(app, &params.host, params.port).await;
+        let addr = format!("{}:{}", dial, params.port);
         if let Some(secs) = params.connect_timeout.filter(|&s| s > 0) {
             tokio::time::timeout(
                 std::time::Duration::from_secs(secs.into()),

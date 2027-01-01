@@ -19,6 +19,7 @@ pub struct JumpHostParams {
 /// that is bidirectionally bridged to it. The returned stream can be passed
 /// directly to russh::client::connect_stream or used as a TCP transport for RDP.
 pub async fn open_jump_channel(
+    app: &tauri::AppHandle,
     params: &JumpHostParams,
     target_host: &str,
     target_port: u16,
@@ -49,9 +50,10 @@ pub async fn open_jump_channel(
     let mut config = client::Config::default();
     config.preferred = crate::commands::ssh::preferred(false);
     let config = Arc::new(config);
+    let dial = crate::commands::tailscale::dial_host(app, &params.host, params.port).await;
     let mut session = client::connect(
         config,
-        format!("{}:{}", params.host, params.port),
+        format!("{}:{}", dial, params.port),
         JumpHostHandler { host: params.host.clone() },
     )
     .await

@@ -330,6 +330,45 @@ pub async fn sync_tailscale(app: tauri::AppHandle) -> Result<SyncResult, String>
     })
 }
 
+/// The address to dial for `host`: normally `host` itself. A name that does not
+/// resolve here, as when MagicDNS is off, becomes its device's Tailscale address
+/// if a synced group has a connection for it.
+pub(crate) async fn dial_host(app: &tauri::AppHandle, host: &str, port: u16) -> String {
+    let Ok(store) = load_store(app) else { return host.into() };
+    if links_to(&store, host).next().is_none() || tokio::net::lookup_host((host, port)).await.is_ok() {
+        return host.into();
+    }
+    match read_status().await {
+        Ok(Some(status)) if status.backend_state == "Running" => {
+            if let Some(ip) = linked_address(&store, &Tailnet::from(status), host) {
+                log::info!("[tailscale] {host} does not resolve, using {ip}");
+                return ip;
+            }
+        }
+        Ok(_) => {}
+        Err(e) => log::warn!("[tailscale] no address for {host}: {e}"),
+    }
+    host.into()
+}
+
+/// The devices that connections to `host` are linked to, in groups that sync.
+fn links_to<'a>(store: &'a AppStore, host: &'a str) -> impl Iterator<Item = &'a TailscaleLink> {
+    store
+        .connections
+        .iter()
+        .filter(move |c| c.host == host)
+        .filter(|c| store.groups.iter().any(|g| g.tailscale_sync && Some(&g.id) == c.group_id.as_ref()))
+        .filter_map(|c| c.tailscale.as_ref())
+}
+
+/// A saved login is sent to this address, so the name, the link and the tailnet
+/// must all agree: a link outlives a change of host, and names repeat across tailnets.
+fn linked_address(store: &AppStore, tailnet: &Tailnet, host: &str) -> Option<String> {
+    let link = links_to(store, host).find(|l| l.tailnet == tailnet.suffix)?;
+    let device = tailnet.devices.iter().find(|d| d.id == link.node_id && d.is_host(host))?;
+    device.ips.first().cloned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -494,5 +533,43 @@ mod tests {
 
         assert!(!apply(&mut s, &tailnet()));
         assert_eq!(labels(&s), ["desk"]);
+    }
+
+    /// A store where the user's own connection to `host` was linked to device n1.
+    fn linked_by_name(host: &str) -> AppStore {
+        let mut s = synced_store();
+        by_node(&mut s, "n1").host = host.into();
+        s
+    }
+
+    #[test]
+    fn a_linked_name_has_the_devices_address() {
+        for host in ["web", "WEB", "web.tail1.ts.net"] {
+            let address = linked_address(&linked_by_name(host), &tailnet(), host);
+            assert_eq!(address.as_deref(), Some("100.64.0.1"), "{host}");
+        }
+    }
+
+    #[test]
+    fn only_linked_connections_in_synced_groups_get_an_address() {
+        let mut unlinked = linked_by_name("web");
+        by_node(&mut unlinked, "n1").tailscale = None;
+        assert_eq!(linked_address(&unlinked, &tailnet(), "web"), None);
+
+        let mut sync_off = linked_by_name("web");
+        sync_off.groups[0].tailscale_sync = false;
+        assert_eq!(linked_address(&sync_off, &tailnet(), "web"), None);
+    }
+
+    #[test]
+    fn a_login_is_never_redirected_to_another_machine() {
+        // The user pointed the connection somewhere else after it was linked.
+        let moved = linked_by_name("web.example.com");
+        assert_eq!(linked_address(&moved, &tailnet(), "web.example.com"), None);
+
+        // Same name and node ID on another tailnet. Headscale numbers nodes 1, 2, 3…
+        let mut other = tailnet();
+        other.suffix = "tail2.ts.net".into();
+        assert_eq!(linked_address(&linked_by_name("web"), &other, "web"), None);
     }
 }

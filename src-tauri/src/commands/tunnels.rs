@@ -154,8 +154,9 @@ async fn run_tunnel_listener(
                     Ok((mut tcp_stream, _)) => {
                         let jump = Arc::clone(&jump);
                         let host = Arc::clone(&remote_host);
+                        let app = app.clone();
                         tokio::spawn(async move {
-                            match crate::commands::tunnel_utils::open_jump_channel(&jump, &host, remote_port).await {
+                            match crate::commands::tunnel_utils::open_jump_channel(&app, &jump, &host, remote_port).await {
                                 Ok(mut jump_stream) => {
                                     let _ = tokio::io::copy_bidirectional(&mut tcp_stream, &mut jump_stream).await;
                                 }
