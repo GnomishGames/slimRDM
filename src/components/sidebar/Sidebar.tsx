@@ -425,7 +425,9 @@ function ConnectionItem({
   const setActiveSession = useAppStore((s) => s.setActiveSession);
   const groups = useAppStore((s) => s.groups);
   const connStatus = session?.status ?? "idle";
-  const online = useAppStore((s) => conn.tailscale ? s.tailscale?.online[conn.tailscale.nodeId] : undefined);
+  const online = useAppStore((s) => conn.tailscale && conn.tailscale.tailnet === s.tailscale?.network
+    ? s.tailscale.online[conn.tailscale.nodeId]
+    : undefined);
 
   // Highlight the item when its session belongs to the tab currently on screen
   // (mirrors the .tab--active accent in SessionTabs). With splits, every pane in

@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use super::connections::{load_store, save_store};
 use crate::store::{
-    new_id, now_ts, AppStore, AuthType, Connection, ConnectionType, SyncedFields, TailscaleLink,
+    new_id, now_ts, AppStore, AuthType, Connection, ConnectionType, Group, SyncedFields, TailscaleLink,
+    TailscaleNetwork,
 };
 
 const CLI_TIMEOUT: Duration = Duration::from_secs(10);
@@ -27,7 +28,15 @@ struct Status {
     #[serde(rename = "MagicDNSSuffix", default)]
     magic_dns_suffix: String,
     #[serde(default)]
+    current_tailnet: Option<CurrentTailnet>,
+    #[serde(default)]
     peer: Option<HashMap<String, Peer>>,
+}
+
+#[derive(Deserialize)]
+struct CurrentTailnet {
+    #[serde(rename = "StableID", default)]
+    id: String,
 }
 
 #[derive(Deserialize)]
@@ -94,7 +103,7 @@ impl Device {
 }
 
 struct Tailnet {
-    suffix: String,
+    network: TailscaleNetwork,
     /// Every peer, including those that get no connection.
     peer_ids: HashSet<String>,
     devices: Vec<Device>,
@@ -106,14 +115,71 @@ impl From<Status> for Tailnet {
         let peer_ids = peers.values().map(|p| p.id.clone()).collect();
         let mut devices: Vec<_> = peers.into_values().filter_map(Device::from_peer).collect();
         devices.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-        Self { suffix: status.magic_dns_suffix, peer_ids, devices }
+        let network = TailscaleNetwork {
+            id: status.current_tailnet.map(|t| t.id).unwrap_or_default(),
+            suffix: status.magic_dns_suffix,
+        };
+        Self { network, peer_ids, devices }
     }
 }
 
-/// Applies the tailnet to every synced group. Returns whether anything changed.
-fn apply(store: &mut AppStore, tailnet: &Tailnet) -> bool {
+impl Tailnet {
+    fn is(&self, other: &TailscaleNetwork) -> bool {
+        if self.network.id.is_empty() || other.id.is_empty() {
+            self.network.suffix == other.suffix
+        } else {
+            self.network.id == other.id
+        }
+    }
+
+    fn syncs(&self, group: &Group) -> bool {
+        group.tailscale_sync && group.tailscale_network.as_ref().is_some_and(|n| self.is(n))
+    }
+
+    /// Node IDs alone are not enough: Headscale numbers its nodes 1, 2, 3…
+    fn has(&self, link: &TailscaleLink, device: &Device) -> bool {
+        link.tailnet == self.network.suffix && link.node_id == device.id
+    }
+}
+
+/// Ties each synced group to one network. Otherwise signing in to another would
+/// add its devices to the group, and give them the group's login.
+fn follow_networks(store: &mut AppStore, tailnet: &Tailnet) -> bool {
     let mut changed = false;
-    let groups: Vec<_> = store.groups.iter().filter(|g| g.tailscale_sync).cloned().collect();
+    let current = &tailnet.network;
+    for group in store.groups.iter_mut().filter(|g| g.tailscale_sync) {
+        let mut links: Vec<_> = store
+            .connections
+            .iter_mut()
+            .filter(|c| c.group_id.as_ref() == Some(&group.id))
+            .filter_map(|c| c.tailscale.as_mut())
+            .collect();
+        let mut network = group.tailscale_network.clone().unwrap_or_else(|| match links.first() {
+            // Synced before the network was recorded.
+            Some(link) => TailscaleNetwork { id: String::new(), suffix: link.tailnet.clone() },
+            None => current.clone(),
+        });
+        if tailnet.is(&network) {
+            // The network may have been renamed.
+            for link in links.iter_mut().filter(|l| l.tailnet == network.suffix && l.tailnet != current.suffix) {
+                link.tailnet = current.suffix.clone();
+                changed = true;
+            }
+            network = current.clone();
+        }
+        if group.tailscale_network.as_ref() != Some(&network) {
+            group.tailscale_network = Some(network);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Applies the tailnet to the groups that follow it. Returns whether anything changed.
+fn apply(store: &mut AppStore, tailnet: &Tailnet) -> bool {
+    let mut changed = follow_networks(store, tailnet);
+    let suffix = &tailnet.network.suffix;
+    let groups: Vec<_> = store.groups.iter().filter(|g| tailnet.syncs(g)).cloned().collect();
     for group in groups {
         for device in &tailnet.devices {
             let mut present = false;
@@ -122,11 +188,11 @@ fn apply(store: &mut AppStore, tailnet: &Tailnet) -> bool {
                     continue;
                 }
                 match &conn.tailscale {
-                    Some(link) if link.node_id == device.id => {}
+                    Some(link) if tailnet.has(link, device) => {}
                     None if conn.connection_type != ConnectionType::Trm && device.is_host(&conn.host) => {
                         conn.tailscale = Some(TailscaleLink {
                             node_id: device.id.clone(),
-                            tailnet: tailnet.suffix.clone(),
+                            tailnet: suffix.clone(),
                             synced: None,
                             edited: false,
                         });
@@ -135,10 +201,10 @@ fn apply(store: &mut AppStore, tailnet: &Tailnet) -> bool {
                     _ => continue,
                 }
                 present = true;
-                changed |= refresh(conn, device, &tailnet.suffix);
+                changed |= refresh(conn, device);
             }
             if !present && !group.tailscale_ignored.contains(&device.id) {
-                store.connections.push(connection_for(device, &group.id, group.username.as_deref(), &tailnet.suffix));
+                store.connections.push(connection_for(device, &group.id, group.username.as_deref(), suffix));
                 changed = true;
             }
         }
@@ -147,25 +213,20 @@ fn apply(store: &mut AppStore, tailnet: &Tailnet) -> bool {
 }
 
 /// Follows a device's name and address, except where the user has set their own.
-fn refresh(conn: &mut Connection, device: &Device, tailnet: &str) -> bool {
-    let Some(link) = conn.tailscale.as_mut() else { return false };
-    let mut changed = false;
-    if link.tailnet != tailnet {
-        link.tailnet = tailnet.to_string();
-        changed = true;
-    }
+fn refresh(conn: &mut Connection, device: &Device) -> bool {
     let current = device.fields();
-    if let Some(synced) = link.synced.as_mut().filter(|s| **s != current) {
-        if conn.label == synced.label {
-            conn.label = current.label.clone();
-        }
-        if conn.host == synced.host {
-            conn.host = current.host.clone();
-        }
-        *synced = current;
-        changed = true;
+    let link = conn.tailscale.as_mut();
+    let Some(synced) = link.and_then(|l| l.synced.as_mut()).filter(|s| **s != current) else {
+        return false;
+    };
+    if conn.label == synced.label {
+        conn.label = current.label.clone();
     }
-    changed
+    if conn.host == synced.host {
+        conn.host = current.host.clone();
+    }
+    *synced = current;
+    true
 }
 
 /// Drops connections whose device has left the tailnet, if the sync made them
@@ -176,7 +237,7 @@ fn remove_departed(store: &mut AppStore, tailnet: &Tailnet) -> bool {
         return false;
     }
     let synced_groups: HashSet<_> =
-        store.groups.iter().filter(|g| g.tailscale_sync).map(|g| g.id.clone()).collect();
+        store.groups.iter().filter(|g| tailnet.syncs(g)).map(|g| g.id.clone()).collect();
     let jump_hosts: HashSet<_> = store
         .connections
         .iter()
@@ -189,7 +250,7 @@ fn remove_departed(store: &mut AppStore, tailnet: &Tailnet) -> bool {
         link.synced.is_none()
             || link.edited
             // Signed in to another tailnet: these devices are out of sight, not gone.
-            || link.tailnet != tailnet.suffix
+            || link.tailnet != tailnet.network.suffix
             || tailnet.peer_ids.contains(&link.node_id)
             || jump_hosts.contains(&conn.id)
             || !conn.group_id.as_ref().is_some_and(|g| synced_groups.contains(g))
@@ -269,7 +330,9 @@ pub enum ClientState {
 #[serde(rename_all = "camelCase")]
 pub struct SyncResult {
     pub state: ClientState,
-    /// Whether each device is online, by node ID.
+    /// MagicDNS suffix of the network this computer is on.
+    pub network: Option<String>,
+    /// Whether each device on it is online, by node ID.
     pub online: HashMap<String, bool>,
     pub changed: bool,
 }
@@ -308,9 +371,14 @@ async fn read_status() -> Result<Option<Status>, String> {
     Ok(None)
 }
 
+pub(crate) async fn current_network() -> Option<TailscaleNetwork> {
+    let status = read_status().await.ok().flatten()?;
+    (status.backend_state == "Running").then(|| Tailnet::from(status).network)
+}
+
 #[tauri::command]
 pub async fn sync_tailscale(app: tauri::AppHandle) -> Result<SyncResult, String> {
-    let idle = |state| SyncResult { state, online: HashMap::new(), changed: false };
+    let idle = |state| SyncResult { state, network: None, online: HashMap::new(), changed: false };
     let Some(status) = read_status().await? else {
         return Ok(idle(ClientState::Missing));
     };
@@ -325,6 +393,7 @@ pub async fn sync_tailscale(app: tauri::AppHandle) -> Result<SyncResult, String>
     }
     Ok(SyncResult {
         state: ClientState::Running,
+        network: Some(tailnet.network.suffix),
         online: tailnet.devices.into_iter().map(|d| (d.id, d.online)).collect(),
         changed,
     })
@@ -364,15 +433,16 @@ fn links_to<'a>(store: &'a AppStore, host: &'a str) -> impl Iterator<Item = &'a 
 /// A saved login is sent to this address, so the name, the link and the tailnet
 /// must all agree: a link outlives a change of host, and names repeat across tailnets.
 fn linked_address(store: &AppStore, tailnet: &Tailnet, host: &str) -> Option<String> {
-    let link = links_to(store, host).find(|l| l.tailnet == tailnet.suffix)?;
-    let device = tailnet.devices.iter().find(|d| d.id == link.node_id && d.is_host(host))?;
+    let device = tailnet
+        .devices
+        .iter()
+        .find(|d| d.is_host(host) && links_to(store, host).any(|l| tailnet.has(l, d)))?;
     device.ips.first().cloned()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::Group;
 
     const STATUS: &str = r#"{
         "BackendState": "Running",
@@ -515,7 +585,7 @@ mod tests {
     fn another_or_unloaded_tailnet_removes_nothing() {
         let mut s = synced_store();
         let mut other = without("n1");
-        other.suffix = "tail2.ts.net".into();
+        other.network.suffix = "tail2.ts.net".into();
         other.devices.clear();
         assert!(!apply(&mut s, &other));
 
@@ -533,6 +603,65 @@ mod tests {
 
         assert!(!apply(&mut s, &tailnet()));
         assert_eq!(labels(&s), ["desk"]);
+    }
+
+    /// Another network whose nodes have the same IDs, as any two Headscale ones do.
+    fn elsewhere() -> Tailnet {
+        let mut t = tailnet();
+        t.network.suffix = "shop.internal".into();
+        for d in &mut t.devices {
+            d.name = format!("shop-{}", d.name);
+            d.ips = vec![format!("100.64.9.{}", d.id.trim_start_matches('n'))];
+        }
+        t
+    }
+
+    fn snapshot(s: &AppStore) -> serde_json::Value {
+        serde_json::to_value(s).unwrap()
+    }
+
+    #[test]
+    fn a_group_ignores_every_network_but_its_own() {
+        let mut s = synced_store();
+        let before = snapshot(&s);
+        assert!(!apply(&mut s, &elsewhere()));
+        assert_eq!(snapshot(&s), before);
+    }
+
+    #[test]
+    fn each_group_gets_its_own_networks_devices() {
+        let mut s = synced_store();
+        s.groups.push(Group { id: "shop".into(), tailscale_network: None, ..s.groups[0].clone() });
+        assert!(apply(&mut s, &elsewhere()));
+        assert_eq!(labels(&s), ["desk", "web", "shop-desk", "shop-web"]);
+
+        assert!(!apply(&mut s, &tailnet()));
+        assert!(!apply(&mut s, &elsewhere()));
+    }
+
+    #[test]
+    fn a_group_synced_by_an_older_version_follows_the_network_it_is_linked_to() {
+        for now in [tailnet(), elsewhere()] {
+            let mut s = synced_store();
+            let before = snapshot(&s);
+            s.groups[0].tailscale_network = None;
+            assert!(apply(&mut s, &now));
+            assert_eq!(snapshot(&s), before);
+        }
+    }
+
+    #[test]
+    fn a_renamed_network_is_still_the_same_one() {
+        let mut named = tailnet();
+        named.network.id = "T1".into();
+        let mut s = store();
+        apply(&mut s, &named);
+
+        named.network.suffix = "yak-bebop.ts.net".into();
+        assert!(apply(&mut s, &named));
+        assert_eq!(labels(&s), ["desk", "web"]);
+        assert!(s.connections.iter().all(|c| c.tailscale.as_ref().unwrap().tailnet == "yak-bebop.ts.net"));
+        assert!(!apply(&mut s, &named));
     }
 
     /// A store where the user's own connection to `host` was linked to device n1.
@@ -567,9 +696,9 @@ mod tests {
         let moved = linked_by_name("web.example.com");
         assert_eq!(linked_address(&moved, &tailnet(), "web.example.com"), None);
 
-        // Same name and node ID on another tailnet. Headscale numbers nodes 1, 2, 3…
+        // Same name and node ID on another tailnet.
         let mut other = tailnet();
-        other.suffix = "tail2.ts.net".into();
+        other.network.suffix = "tail2.ts.net".into();
         assert_eq!(linked_address(&linked_by_name("web"), &other, "web"), None);
     }
 }

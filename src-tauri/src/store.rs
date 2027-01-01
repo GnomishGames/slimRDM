@@ -121,9 +121,21 @@ pub struct Group {
     /// Keep a connection here for every device on the tailnet.
     #[serde(default)]
     pub tailscale_sync: bool,
+    /// The network it follows. Set by the sync.
+    #[serde(default)]
+    pub tailscale_network: Option<TailscaleNetwork>,
     /// Node IDs the user removed from this group.
     #[serde(default)]
     pub tailscale_ignored: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TailscaleNetwork {
+    /// Survives a rename of the network. Empty on Headscale.
+    pub id: String,
+    /// MagicDNS suffix.
+    pub suffix: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

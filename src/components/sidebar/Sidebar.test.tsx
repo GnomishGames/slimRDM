@@ -18,11 +18,11 @@ const render = (conn: Connection, tailscale: TailscaleStatus | null) => {
 };
 
 describe("Tailscale status dot", () => {
-  const status: TailscaleStatus = { state: "running", online: { n1: true, n2: false } };
+  const status: TailscaleStatus = { state: "running", network: "home", online: { n1: true, n2: false } };
 
   it("shows whether a synced device is online", () => {
-    expect(render(connection("up", { nodeId: "n1" }), status)).toContain("Online in Tailscale");
-    expect(render(connection("down", { nodeId: "n2" }), status)).toContain("Offline in Tailscale");
+    expect(render(connection("up", { nodeId: "n1", tailnet: "home" }), status)).toContain("Online in Tailscale");
+    expect(render(connection("down", { nodeId: "n2", tailnet: "home" }), status)).toContain("Offline in Tailscale");
   });
 
   it("is left off a connection that is not a tailnet device", () => {
@@ -32,7 +32,11 @@ describe("Tailscale status dot", () => {
     expect(html).not.toContain("in Tailscale");
   });
 
+  it("is left off a device on another network, whose ID may be the same", () => {
+    expect(render(connection("up", { nodeId: "n1", tailnet: "shop" }), status)).not.toContain("in Tailscale");
+  });
+
   it("is left off when the last check failed", () => {
-    expect(render(connection("up", { nodeId: "n1" }), null)).not.toContain("in Tailscale");
+    expect(render(connection("up", { nodeId: "n1", tailnet: "home" }), null)).not.toContain("in Tailscale");
   });
 });

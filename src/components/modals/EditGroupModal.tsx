@@ -2,10 +2,23 @@ import { useState, useRef } from "react";
 import { X, FolderOpen } from "lucide-react";
 import { useAppStore } from "../../store/appStore";
 import { credentials, dialog } from "../../utils/tauri";
-import { AuthType, Group, LogMode } from "../../types";
+import { AuthType, Group, LogMode, TailscaleStatus } from "../../types";
 import { sortCategories } from "../../utils/ordering";
 import clsx from "clsx";
 
+
+function syncHint(group: Group, on: boolean, hasLogin: boolean, tailscale: TailscaleStatus | null): string {
+  if (!on) return "Off";
+  if (tailscale?.state === "missing") return "Tailscale isn't installed on this computer";
+  if (tailscale?.state === "stopped") return "Tailscale is stopped or signed out";
+  const current = tailscale?.network;
+  const followed = group.tailscaleSync ? group.tailscaleNetwork?.suffix : current;
+  if (followed && current && followed !== current) {
+    return `Paused: this group follows ${followed}, but this computer is on ${current}. To follow that instead, save with sync off, then turn it on again`;
+  }
+  const devices = `Adds the devices on ${followed || "your tailnet"}`;
+  return hasLogin ? `${devices}, using the login above` : `${devices}. Set a username above so they can log in`;
+}
 
 interface Props {
   group: Group;
@@ -209,15 +222,7 @@ export function EditGroupModal({ group, onClose }: Props) {
                 <span className="toggle-thumb" />
               </button>
               <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                {!tailscaleSync
-                  ? "Off"
-                  : tailscale?.state === "missing"
-                    ? "Tailscale isn't installed on this computer"
-                    : tailscale?.state === "stopped"
-                      ? "Tailscale is stopped or signed out"
-                      : username.trim()
-                        ? "Adds your tailnet's devices, using the login above"
-                        : "Adds your tailnet's devices. Set a username above so they can log in"}
+                {syncHint(group, tailscaleSync, !!username.trim(), tailscale)}
               </span>
             </div>
           </Field>

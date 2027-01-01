@@ -82,9 +82,12 @@ discard the whole workspace after a week away.
 
 **Tailscale sync** — `commands/tailscale.rs` reads `tailscale status --json`. The backend
 owns `Connection.tailscale`; `update_connection` ignores what the frontend sends for it.
-A device is removed only when the client is running, lists at least one peer, and is on
-the same tailnet as before: a client that is still starting or signed in to another
-account otherwise looks like every device was deleted. Deleting or moving a synced
+A synced group follows one network (`Group.tailscale_network`) and ignores all others:
+without that, signing in elsewhere fills it with that network's devices and hands them the
+group's login. Match a link on network *and* node ID, because Headscale numbers nodes
+1, 2, 3…, so IDs repeat. Headscale also has no network ID, hence the fallback to the suffix.
+A device is removed only when the client is running and lists at least one peer: one that
+is still starting otherwise looks like every device was deleted. Deleting or moving a synced
 connection must go through `ignore_device`, or the next sync puts it back.
 
 **Terminal copy and paste** — `src/utils/terminalClipboard.ts` owns all of it, and

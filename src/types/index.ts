@@ -39,12 +39,14 @@ export interface Connection {
   logSessions?: LogMode;
   allowLegacyCrypto?: boolean;
   /** Set by the backend when this is a device on a synced tailnet. */
-  tailscale?: { nodeId: string } | null;
+  tailscale?: { nodeId: string; tailnet: string } | null;
 }
 
 export interface TailscaleStatus {
   state: "running" | "stopped" | "missing";
-  /** Whether each device is online, by node ID. */
+  /** The network this computer is on. */
+  network: string | null;
+  /** Whether each device on it is online, by node ID. */
   online: Record<string, boolean>;
 }
 
@@ -66,6 +68,8 @@ export interface Group {
   categoryId?: string;
   logSessions?: LogMode;
   tailscaleSync?: boolean;
+  /** Set by the backend: the network the group follows. */
+  tailscaleNetwork?: { suffix: string } | null;
 }
 
 export interface Session {
