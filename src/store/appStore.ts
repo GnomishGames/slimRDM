@@ -155,7 +155,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const { changed, ...tailscale } =
         await invoke<TailscaleStatus & { changed: boolean }>("sync_tailscale");
       set({ tailscale });
-      if (changed) await get().loadConnections();
+      if (changed) await Promise.all([get().loadConnections(), get().loadGroups()]);
     } catch (err) {
       console.error(err);
       set({ tailscale: null });

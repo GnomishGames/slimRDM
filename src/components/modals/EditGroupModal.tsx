@@ -2,10 +2,27 @@ import { useState, useRef } from "react";
 import { X, FolderOpen } from "lucide-react";
 import { useAppStore } from "../../store/appStore";
 import { credentials, dialog } from "../../utils/tauri";
-import { AuthType, Group, LogMode } from "../../types";
+import { AuthType, Group, LogMode, TailscaleStatus } from "../../types";
 import { sortCategories } from "../../utils/ordering";
 import clsx from "clsx";
 
+
+/** The network the group follows, or will once its sync is saved. */
+const followedNetwork = (group: Group, tailscale: TailscaleStatus | null) =>
+  group.tailscaleSync ? group.tailscaleNetwork?.suffix : tailscale?.network;
+
+function syncHint(group: Group, on: boolean, hasLogin: boolean, tailscale: TailscaleStatus | null): string {
+  if (!on) return "Off";
+  if (tailscale?.state === "missing") return "Tailscale isn't installed on this computer";
+  if (tailscale?.state === "stopped") return "Tailscale is stopped or signed out";
+  const current = tailscale?.network;
+  const followed = followedNetwork(group, tailscale);
+  if (followed && current && followed !== current) {
+    return `Paused: this group follows ${followed}, but this computer is on ${current}. To follow that instead, save with sync off, then turn it on again`;
+  }
+  const devices = `Adds the devices on ${followed || "your tailnet"}`;
+  return hasLogin ? `${devices}, using the login above` : `${devices}. Set a username above so they can log in`;
+}
 
 interface Props {
   group: Group;
@@ -23,8 +40,18 @@ export function EditGroupModal({ group, onClose }: Props) {
   const [privateKeyPath, setPrivateKeyPath] = useState(group.privateKeyPath ?? "");
   const [logSessions, setLogSessions] = useState<LogMode>(group.logSessions ?? "inherit");
   const [tailscaleSync, setTailscaleSync] = useState(group.tailscaleSync ?? false);
+  const [tailscaleTags, setTailscaleTags] = useState(group.tailscaleTags ?? []);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
+
+  const networkTags = tailscale?.network === followedNetwork(group, tailscale) ? tailscale?.tags ?? [] : [];
+  const tagChoices = [...new Set([...networkTags, ...(group.tailscaleTags ?? [])])].sort();
+
+  const toggleTailscaleSync = () => {
+    // Nothing has asked Tailscale yet if no group was syncing.
+    if (!tailscaleSync && !tailscale) syncTailscale();
+    setTailscaleSync(!tailscaleSync);
+  };
 
   const hasExistingCreds = !!(group.credentialRef || group.privateKeyPath);
 
@@ -71,6 +98,7 @@ export function EditGroupModal({ group, onClose }: Props) {
         privateKeyPath: keyPath,
         logSessions,
         tailscaleSync,
+        tailscaleTags,
       });
       if (tailscaleSync) syncTailscale();
       onClose();
@@ -204,23 +232,41 @@ export function EditGroupModal({ group, onClose }: Props) {
                 aria-checked={tailscaleSync}
                 aria-label="Sync with Tailscale"
                 className={clsx("toggle", tailscaleSync && "toggle--on")}
-                onClick={() => setTailscaleSync((v) => !v)}
+                onClick={toggleTailscaleSync}
               >
                 <span className="toggle-thumb" />
               </button>
               <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                {!tailscaleSync
-                  ? "Off"
-                  : tailscale?.state === "missing"
-                    ? "Tailscale isn't installed on this computer"
-                    : tailscale?.state === "stopped"
-                      ? "Tailscale is stopped or signed out"
-                      : username.trim()
-                        ? "Adds your tailnet's devices, using the login above"
-                        : "Adds your tailnet's devices. Set a username above so they can log in"}
+                {syncHint(group, tailscaleSync, !!username.trim(), tailscale)}
               </span>
             </div>
           </Field>
+
+          {tailscaleSync && tagChoices.length > 0 && (
+            <Field label="Only with tag">
+              <div className="auth-tabs" style={{ flexWrap: "wrap" }}>
+                {tagChoices.map((tag) => {
+                  const on = tailscaleTags.includes(tag);
+                  return (
+                    <button
+                      key={tag}
+                      type="button"
+                      aria-pressed={on}
+                      className={clsx("auth-tab", on && "auth-tab--active")}
+                      onClick={() => setTailscaleTags(on ? tailscaleTags.filter((t) => t !== tag) : [...tailscaleTags, tag])}
+                    >
+                      {tag}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="field-hint">
+                {tailscaleTags.length === 0
+                  ? "None picked, so every device is added"
+                  : "Devices with none of these tags are left out. Connections you added or edited stay"}
+              </p>
+            </Field>
+          )}
 
           <div className="field-section-divider">Session Logging</div>
 

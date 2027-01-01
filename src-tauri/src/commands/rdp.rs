@@ -257,15 +257,20 @@ async fn connect_attempt(
     tls: TlsMode,
 ) -> Result<(), SessionFailure> {
     if let Some(ref jump) = params.jump_host_params {
-        let stream = open_jump_channel(jump, &params.host, params.port)
+        let stream = open_jump_channel(app, jump, &params.host, params.port)
             .await
             .map_err(|e| format!("Jump host error: {e}"))?;
         let client_addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
         run_rdp_inner(app, params, input_rx, password, stream, client_addr, tls).await
     } else {
-        let tcp = TcpStream::connect(format!("{}:{}", params.host, params.port))
-            .await
-            .map_err(|e| format!("TCP connect failed: {e}"))?;
+        let dial = crate::commands::tailscale::dial_host(app, &params.host, params.port).await;
+        let tcp = match TcpStream::connect(format!("{}:{}", dial, params.port)).await {
+            Ok(tcp) => tcp,
+            Err(e) => {
+                let message = format!("TCP connect failed: {e}");
+                return Err(crate::commands::tailscale::explain(app, &params.host, message).await.into());
+            }
+        };
         let client_addr = tcp.local_addr().map_err(|e| e.to_string())?;
         run_rdp_inner(app, params, input_rx, password, tcp, client_addr, tls).await
     }

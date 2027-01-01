@@ -121,9 +121,24 @@ pub struct Group {
     /// Keep a connection here for every device on the tailnet.
     #[serde(default)]
     pub tailscale_sync: bool,
+    /// Only devices with one of these tags. Empty for all devices.
+    #[serde(default)]
+    pub tailscale_tags: Vec<String>,
+    /// The network it follows. Set by the sync.
+    #[serde(default)]
+    pub tailscale_network: Option<TailscaleNetwork>,
     /// Node IDs the user removed from this group.
     #[serde(default)]
     pub tailscale_ignored: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TailscaleNetwork {
+    /// Survives a rename of the network. Empty on Headscale.
+    pub id: String,
+    /// MagicDNS suffix.
+    pub suffix: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -224,6 +239,8 @@ pub struct UpdateGroup {
     pub log_sessions: LogMode,
     #[serde(default)]
     pub tailscale_sync: bool,
+    #[serde(default)]
+    pub tailscale_tags: Vec<String>,
 }
 
 pub fn init(_app: &AppHandle) -> anyhow::Result<()> {

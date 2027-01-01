@@ -1,5 +1,6 @@
 use crate::store::{Group, NewGroup, UpdateGroup, new_id};
 use super::connections::{load_store, save_store};
+use super::tailscale;
 
 #[tauri::command]
 pub async fn list_groups(app: tauri::AppHandle) -> std::result::Result<Vec<Group>, String> {
@@ -24,6 +25,8 @@ pub async fn add_group(app: tauri::AppHandle, group: NewGroup) -> std::result::R
         category_id: group.category_id,
         log_sessions: Default::default(),
         tailscale_sync: false,
+        tailscale_tags: vec![],
+        tailscale_network: None,
         tailscale_ignored: vec![],
     };
     store.groups.push(g.clone());
@@ -33,6 +36,11 @@ pub async fn add_group(app: tauri::AppHandle, group: NewGroup) -> std::result::R
 
 #[tauri::command]
 pub async fn update_group(app: tauri::AppHandle, group: UpdateGroup) -> std::result::Result<Group, String> {
+    let synced = load_store(&app).map_err(|e| e.to_string())?
+        .groups.iter().any(|g| g.id == group.id && g.tailscale_sync);
+    let starting = group.tailscale_sync && !synced;
+    let network = if starting { tailscale::current_network().await } else { None };
+
     let mut store = load_store(&app).map_err(|e| e.to_string())?;
     let g = store.groups.iter_mut()
         .find(|g| g.id == group.id)
@@ -47,10 +55,12 @@ pub async fn update_group(app: tauri::AppHandle, group: UpdateGroup) -> std::res
     g.category_id = group.category_id;
     g.log_sessions = group.log_sessions;
     // Switching the sync on again starts over, removed devices included.
-    if group.tailscale_sync && !g.tailscale_sync {
+    if starting {
         g.tailscale_ignored.clear();
+        g.tailscale_network = network;
     }
     g.tailscale_sync = group.tailscale_sync;
+    g.tailscale_tags = group.tailscale_tags;
     let updated = g.clone();
     save_store(&app, &store).map_err(|e| e.to_string())?;
     Ok(updated)
