@@ -152,6 +152,7 @@ mod tests {
             category_id: category_id.map(Into::into),
             log_sessions: Default::default(),
             tailscale_sync: false,
+            tailscale_tags: vec![],
             tailscale_network: None,
             tailscale_ignored: vec![],
         }

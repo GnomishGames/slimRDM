@@ -1,7 +1,7 @@
 //! Keeps groups in step with the devices on the user's tailnet, as reported by
 //! the local Tailscale client.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -64,6 +64,7 @@ struct Device {
     name: String,
     dns_name: String,
     ips: Vec<String>,
+    tags: Vec<String>,
     windows: bool,
     online: bool,
 }
@@ -71,9 +72,9 @@ struct Device {
 impl Device {
     fn from_peer(peer: Peer) -> Option<Self> {
         let os = peer.os.to_lowercase();
-        let mullvad = peer.tags.unwrap_or_default().iter().any(|t| t == MULLVAD_TAG);
+        let tags = peer.tags.unwrap_or_default();
         let ips = peer.ips.unwrap_or_default();
-        if mullvad || SKIPPED_OS.contains(&os.as_str()) || ips.is_empty() {
+        if tags.iter().any(|t| t == MULLVAD_TAG) || SKIPPED_OS.contains(&os.as_str()) || ips.is_empty() {
             return None;
         }
         let dns_name = peer.dns_name.trim_end_matches('.').to_lowercase();
@@ -83,6 +84,7 @@ impl Device {
             id: peer.id,
             dns_name,
             ips,
+            tags,
             windows: os == "windows",
             online: peer.online,
         })
@@ -94,6 +96,10 @@ impl Device {
             && (host == self.name.to_lowercase()
                 || host == self.dns_name
                 || self.ips.contains(&host))
+    }
+
+    fn belongs_in(&self, group: &Group) -> bool {
+        group.tailscale_tags.is_empty() || self.tags.iter().any(|t| group.tailscale_tags.contains(t))
     }
 
     /// The address rather than the name: it survives a rename and works without MagicDNS.
@@ -182,6 +188,7 @@ fn apply(store: &mut AppStore, tailnet: &Tailnet) -> bool {
     let groups: Vec<_> = store.groups.iter().filter(|g| tailnet.syncs(g)).cloned().collect();
     for group in groups {
         for device in &tailnet.devices {
+            let wanted = device.belongs_in(&group);
             let mut present = false;
             for conn in store.connections.iter_mut() {
                 if conn.group_id.as_ref() != Some(&group.id) {
@@ -189,7 +196,7 @@ fn apply(store: &mut AppStore, tailnet: &Tailnet) -> bool {
                 }
                 match &conn.tailscale {
                     Some(link) if tailnet.has(link, device) => {}
-                    None if conn.connection_type != ConnectionType::Trm && device.is_host(&conn.host) => {
+                    None if wanted && conn.connection_type != ConnectionType::Trm && device.is_host(&conn.host) => {
                         conn.tailscale = Some(TailscaleLink {
                             node_id: device.id.clone(),
                             tailnet: suffix.clone(),
@@ -203,7 +210,7 @@ fn apply(store: &mut AppStore, tailnet: &Tailnet) -> bool {
                 present = true;
                 changed |= refresh(conn, device);
             }
-            if !present && !group.tailscale_ignored.contains(&device.id) {
+            if wanted && !present && !group.tailscale_ignored.contains(&device.id) {
                 store.connections.push(connection_for(device, &group.id, group.username.as_deref(), suffix));
                 changed = true;
             }
@@ -229,15 +236,15 @@ fn refresh(conn: &mut Connection, device: &Device) -> bool {
     true
 }
 
-/// Drops connections whose device has left the tailnet, if the sync made them
-/// and the user has not touched them.
+/// Drops connections whose device has left the tailnet or lacks the group's
+/// tags, if the sync made them and the user has not touched them.
 fn remove_departed(store: &mut AppStore, tailnet: &Tailnet) -> bool {
     // A client that has not loaded its peers yet looks like an empty tailnet.
     if tailnet.peer_ids.is_empty() {
         return false;
     }
-    let synced_groups: HashSet<_> =
-        store.groups.iter().filter(|g| tailnet.syncs(g)).map(|g| g.id.clone()).collect();
+    let synced_groups: HashMap<_, _> =
+        store.groups.iter().filter(|g| tailnet.syncs(g)).map(|g| (&g.id, g)).collect();
     let jump_hosts: HashSet<_> = store
         .connections
         .iter()
@@ -247,13 +254,14 @@ fn remove_departed(store: &mut AppStore, tailnet: &Tailnet) -> bool {
     let before = store.connections.len();
     store.connections.retain(|conn| {
         let Some(link) = &conn.tailscale else { return true };
+        let Some(group) = conn.group_id.as_ref().and_then(|g| synced_groups.get(g)) else { return true };
+        let unwanted = tailnet.devices.iter().any(|d| d.id == link.node_id && !d.belongs_in(group));
         link.synced.is_none()
             || link.edited
             // Signed in to another tailnet: these devices are out of sight, not gone.
             || link.tailnet != tailnet.network.suffix
-            || tailnet.peer_ids.contains(&link.node_id)
+            || (tailnet.peer_ids.contains(&link.node_id) && !unwanted)
             || jump_hosts.contains(&conn.id)
-            || !conn.group_id.as_ref().is_some_and(|g| synced_groups.contains(g))
     });
     store.connections.len() != before
 }
@@ -334,6 +342,8 @@ pub struct SyncResult {
     pub network: Option<String>,
     /// Whether each device on it is online, by node ID.
     pub online: HashMap<String, bool>,
+    /// Every tag in use on it.
+    pub tags: BTreeSet<String>,
     pub changed: bool,
 }
 
@@ -378,7 +388,7 @@ pub(crate) async fn current_network() -> Option<TailscaleNetwork> {
 
 #[tauri::command]
 pub async fn sync_tailscale(app: tauri::AppHandle) -> Result<SyncResult, String> {
-    let idle = |state| SyncResult { state, network: None, online: HashMap::new(), changed: false };
+    let idle = |state| SyncResult { state, network: None, online: HashMap::new(), tags: BTreeSet::new(), changed: false };
     let Some(status) = read_status().await? else {
         return Ok(idle(ClientState::Missing));
     };
@@ -394,6 +404,7 @@ pub async fn sync_tailscale(app: tauri::AppHandle) -> Result<SyncResult, String>
     Ok(SyncResult {
         state: ClientState::Running,
         network: Some(tailnet.network.suffix),
+        tags: tailnet.devices.iter().flat_map(|d| d.tags.clone()).collect(),
         online: tailnet.devices.into_iter().map(|d| (d.id, d.online)).collect(),
         changed,
     })
@@ -603,6 +614,32 @@ mod tests {
 
         assert!(!apply(&mut s, &tailnet()));
         assert_eq!(labels(&s), ["desk"]);
+    }
+
+    fn tag_group(s: &mut AppStore, tag: &str) {
+        s.groups[0].tailscale_tags = vec![tag.into()];
+    }
+
+    #[test]
+    fn a_tagged_group_gets_only_devices_with_the_tag() {
+        let mut s = store();
+        tag_group(&mut s, "tag:server"); // desk has it, web has no tags
+        assert!(apply(&mut s, &tailnet()));
+        assert_eq!(labels(&s), ["desk"]);
+    }
+
+    #[test]
+    fn adding_a_tag_removes_only_untouched_connections() {
+        let mut s = synced_store();
+        tag_group(&mut s, "tag:server");
+        assert!(apply(&mut s, &tailnet()));
+        assert_eq!(labels(&s), ["desk"]);
+        assert!(!apply(&mut s, &tailnet()));
+
+        let mut s = synced_store();
+        edit(&mut s, "n1", |c| c.startup_commands = Some("htop".into()));
+        tag_group(&mut s, "tag:server");
+        assert!(!apply(&mut s, &tailnet()));
     }
 
     /// Another network whose nodes have the same IDs, as any two Headscale ones do.

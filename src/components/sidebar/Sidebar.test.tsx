@@ -18,7 +18,7 @@ const render = (conn: Connection, tailscale: TailscaleStatus | null) => {
 };
 
 describe("Tailscale status dot", () => {
-  const status: TailscaleStatus = { state: "running", network: "home", online: { n1: true, n2: false } };
+  const status: TailscaleStatus = { state: "running", network: "home", online: { n1: true, n2: false }, tags: [] };
 
   it("shows whether a synced device is online", () => {
     expect(render(connection("up", { nodeId: "n1", tailnet: "home" }), status)).toContain("Online in Tailscale");

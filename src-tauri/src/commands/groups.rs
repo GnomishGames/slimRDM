@@ -25,6 +25,7 @@ pub async fn add_group(app: tauri::AppHandle, group: NewGroup) -> std::result::R
         category_id: group.category_id,
         log_sessions: Default::default(),
         tailscale_sync: false,
+        tailscale_tags: vec![],
         tailscale_network: None,
         tailscale_ignored: vec![],
     };
@@ -59,6 +60,7 @@ pub async fn update_group(app: tauri::AppHandle, group: UpdateGroup) -> std::res
         g.tailscale_network = network;
     }
     g.tailscale_sync = group.tailscale_sync;
+    g.tailscale_tags = group.tailscale_tags;
     let updated = g.clone();
     save_store(&app, &store).map_err(|e| e.to_string())?;
     Ok(updated)

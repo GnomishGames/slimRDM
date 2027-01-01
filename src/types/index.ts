@@ -48,6 +48,8 @@ export interface TailscaleStatus {
   network: string | null;
   /** Whether each device on it is online, by node ID. */
   online: Record<string, boolean>;
+  /** Every tag in use on it. */
+  tags: string[];
 }
 
 export interface Category {
@@ -68,6 +70,8 @@ export interface Group {
   categoryId?: string;
   logSessions?: LogMode;
   tailscaleSync?: boolean;
+  /** Only sync devices with one of these tags. Empty for all devices. */
+  tailscaleTags?: string[];
   /** Set by the backend: the network the group follows. */
   tailscaleNetwork?: { suffix: string } | null;
 }

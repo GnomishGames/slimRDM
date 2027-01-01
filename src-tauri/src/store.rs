@@ -121,6 +121,9 @@ pub struct Group {
     /// Keep a connection here for every device on the tailnet.
     #[serde(default)]
     pub tailscale_sync: bool,
+    /// Only devices with one of these tags. Empty for all devices.
+    #[serde(default)]
+    pub tailscale_tags: Vec<String>,
     /// The network it follows. Set by the sync.
     #[serde(default)]
     pub tailscale_network: Option<TailscaleNetwork>,
@@ -236,6 +239,8 @@ pub struct UpdateGroup {
     pub log_sessions: LogMode,
     #[serde(default)]
     pub tailscale_sync: bool,
+    #[serde(default)]
+    pub tailscale_tags: Vec<String>,
 }
 
 pub fn init(_app: &AppHandle) -> anyhow::Result<()> {
